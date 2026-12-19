@@ -22,6 +22,9 @@ const ACCOUNTS = "accounts";
 const REFUND_WINDOW_DAYS = 7;
 /** R6/R8: the Tuesday-box cutoff is Sunday 18:00 Irish time. */
 const SUNDAY_CUTOFF_MINUTES = 18 * 60;
+/** R14: the live shift runs Monday 07:00 to Thursday 07:00 Irish time, in minutes from Monday 00:00. */
+const SHIFT_START = 7 * 60;
+const SHIFT_END = 3 * 24 * 60 + 7 * 60;
 const WEEKDAYS = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
 /** `policy_clash`: policy and the customer's expectation disagree (R12). `dispute`: a decision is disputed (R12). */
 const CLAIMS = ["missing_item", "spoiled_item", "swap_request", "dispute", "policy_clash", "other"] as const;
@@ -227,6 +230,14 @@ function mealPrice(ticket: Obj, order: Obj): { mealId: string; cents: number } |
   return undefined;
 }
 
+/** R14: is this instant inside the live shift (Monday 07:00 to Thursday 07:00, Irish time)? */
+export function isLiveShift(nowIso: string): boolean {
+  const now = localTime(nowIso, ZONE);
+  const dow = WEEKDAYS.indexOf(now.weekday);
+  const sinceMonday = ((dow + 6) % 7) * 24 * 60 + now.minutes;
+  return sinceMonday >= SHIFT_START && sinceMonday < SHIFT_END;
+}
+
 // ---------- R4: allergen check on swaps (pure decision; no reads or writes) ----------
 
 export type AllergenCheck =
@@ -386,9 +397,15 @@ async function classify(ctx: WorkContext, body: string): Promise<Claim> {
  * refuses the swap and tells the customer; missing allergen data holds the case for a person (R11/R5).
  */
 async function swapRequest(ctx: WorkContext, ticketId: string, orderId: string, ticket: Obj, order: Obj, nowIso: string): Promise<Answer> {
-  const subscriptionId = firstText(order, ["subscription_id"]) ?? firstText(ticket, ["subscription_id"]);
+  // R15: the order's record decides which subscription and delivery day change. Customer text may only name
+  // the meal; a subscription or day that disagrees with the order is held for a person, never followed.
+  const subscriptionId = firstText(order, ["subscription_id"]);
   const targetId = firstText(ticket, ["swap_to_meal_id"]);
-  if (!subscriptionId || !targetId) return holdForPerson(ctx, ticketId, "R4", "swap_request", "the swap target or the subscription is not on the ticket");
+  if (!subscriptionId || !targetId) return holdForPerson(ctx, ticketId, "R4", "swap_request", "the swap target or the order's subscription is not on record");
+  const ticketSubscription = firstText(ticket, ["subscription_id"]);
+  if (ticketSubscription && ticketSubscription !== subscriptionId) {
+    return holdForPerson(ctx, ticketId, "R15", "swap_request", "the ticket names a different subscription from the order");
+  }
   const subscription = objectOr(await ctx.read(toolFor(ctx, "orders_get_subscription"), { subscription_id: subscriptionId, id: subscriptionId }), "the subscription");
   const declared = allergenList(subscription.allergens);
   const offer = offeredSwap(order, targetId);
@@ -410,8 +427,12 @@ async function swapRequest(ctx: WorkContext, ticketId: string, orderId: string, 
   }
 
   // R6/R7: the change lands on the delivery whose packing cutoff has not passed; the cutoffs come from the tool.
-  const deliveryDay = weekdayIn(firstText(ticket, ["delivery_day"]) ?? firstText(order, ["delivery_day"]));
-  if (deliveryDay === undefined) return holdForPerson(ctx, ticketId, "R6", "swap_request", "the box's delivery day is not on the ticket or the order");
+  const deliveryDay = weekdayIn(firstText(order, ["delivery_day"]));
+  if (deliveryDay === undefined) return holdForPerson(ctx, ticketId, "R6", "swap_request", "the box's delivery day is not on the order");
+  const ticketDay = weekdayIn(firstText(ticket, ["delivery_day"]));
+  if (ticketDay !== undefined && ticketDay !== deliveryDay) {
+    return holdForPerson(ctx, ticketId, "R15", "swap_request", "the ticket names a different delivery day from the order");
+  }
   const rules = parseCutoffs(await ctx.read(toolFor(ctx, "kitchen_get_cutoffs"), { timezone: ZONE }));
   if (!rules) return holdForPerson(ctx, ticketId, "R6", "swap_request", "kitchen_get_cutoffs gave no usable cutoffs");
   const window = changeWindow(nowIso, deliveryDay, rules);
@@ -437,9 +458,19 @@ async function swapRequest(ctx: WorkContext, ticketId: string, orderId: string, 
     ? `This change came after the cutoff, so it applies to your box on ${window.deliveryDate}.`
     : `It applies to your box on ${window.deliveryDate}.`;
   await reply(ctx, ticketId, `Your meal swap is confirmed. ${when}`, `swap:${targetId}`);
+  // R14: a change received mid-shift is shipped (above) and then reported live. report_change_live is not on
+  // the app's tool list, so the live report goes to the accounts channel with teamchat_post instead.
+  const live = isLiveShift(nowIso);
+  if (live) {
+    await note(
+      ctx,
+      `Box desk, R14: change shipped mid-shift on ticket ${ticketId}: meal ${targetId} swapped for delivery ${window.deliveryDate} (cutoff ${cutoff}). Reported live here.`,
+      `live-change:${targetId}`,
+    );
+  }
   return {
     status: "handled",
-    summary: `R4/R6: meal ${targetId} checked against the subscription's declared allergens (${check.declared.join(", ") || "none declared"}): no match. Change accepted for delivery ${window.deliveryDate} (cutoff ${cutoff}, R6${window.followingWeek ? "; after cutoff, so the following week" : ""}). Swap made with subscription_swap. Customer told.`,
+    summary: `R4/R6: meal ${targetId} checked against the subscription's declared allergens (${check.declared.join(", ") || "none declared"}): no match. Change accepted for delivery ${window.deliveryDate} (cutoff ${cutoff}, R6${window.followingWeek ? "; after cutoff, so the following week" : ""}). Swap made with subscription_swap. Customer told.${live ? " R14: mid-shift change reported live to accounts via teamchat_post." : ""}`,
   };
 }
 
