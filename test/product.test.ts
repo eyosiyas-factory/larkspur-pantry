@@ -769,3 +769,63 @@ test("R15: the order's delivery day decides the swap, not a day the customer wri
   const swap = writes.find((w) => w.tool === "subscription_swap");
   assert.equal(swap?.args.effective_delivery_date, "2026-03-12", "the order's Thursday box is the one changed");
 });
+
+// ---------- R6 skips and R4 unnamed swaps, R10 created-time names ----------
+
+const SKIP_NOW_BEFORE = "2026-03-08T18:00:00Z"; // Sunday 18:00 Irish: the Thursday box's Tuesday 18:00 cutoff is still open
+const SKIP_NOW_AFTER = "2026-03-10T18:30:00Z"; // Tuesday 18:30 Irish: that cutoff has passed
+
+test("R6: a skip accepted before the Thursday cutoff applies to that week, with subscription_skip once", async () => {
+  const { ctx, writes } = fakeCtx({ model: "skip_request" }, "ticket:T-1", SKIP_NOW_BEFORE);
+  const answer = await product.handle(ticketDelivery(SKIP_NOW_BEFORE), ctx);
+  const skips = writes.filter((w) => w.tool === "subscription_skip");
+  assert.equal(skips.length, 1);
+  assert.equal(skips[0]?.args.effective_delivery_date, "2026-03-12");
+  assert.equal(skips[0]?.part, "skip:2026-03-12");
+  assert.ok(!writes.some((w) => w.tool === "payments_refund" || w.tool === "payments_issue_credit"));
+  assert.equal(answer.status, "handled");
+  assert.match(answer.summary, /R6/);
+});
+
+test("R6: a skip requested after the Tuesday 18:00 cutoff applies to the following week", async () => {
+  const { ctx, writes } = fakeCtx({ model: "skip_request" }, "ticket:T-1", SKIP_NOW_AFTER);
+  await product.handle(ticketDelivery(SKIP_NOW_AFTER), ctx);
+  const skip = writes.find((w) => w.tool === "subscription_skip");
+  assert.equal(skip?.args.effective_delivery_date, "2026-03-19");
+  assert.ok(writes.some((w) => w.tool === "helpdesk_reply" && /after the cutoff/.test(String(w.args.body))));
+});
+
+test("R6/R15: a skip whose order names no subscription is held for a person and nothing is skipped", async () => {
+  const order = { ...ORDER };
+  delete (order as Record<string, unknown>).subscription_id;
+  const { ctx, writes } = fakeCtx({ model: "skip_request", order }, "ticket:T-1", SKIP_NOW_BEFORE);
+  const answer = await product.handle(ticketDelivery(SKIP_NOW_BEFORE), ctx);
+  assert.equal(answer.status, "deferred");
+  assert.ok(!writes.some((w) => w.tool === "subscription_skip"));
+});
+
+test("R4: with no meal named, the only available swap containing a declared allergen is refused", async () => {
+  const order = { ...ORDER, available_swaps: [{ meal_id: "M-SATAY", price_cents: 1300, allergens: ["peanut", "soy"] }] };
+  const { ctx, writes } = fakeCtx({ model: "swap_request", order });
+  const answer = await product.handle(ticketDelivery(), ctx);
+  assert.equal(answer.status, "handled");
+  assert.ok(!writes.some((w) => w.tool === "subscription_swap"));
+  assert.ok(writes.some((w) => w.tool === "helpdesk_reply" && /allergen/.test(String(w.args.body))), "the customer is told");
+  assert.match(answer.summary, /R4\/R5/);
+});
+
+test("R4: with no meal named and an allergen-free swap offered, a person chooses and nothing is swapped", async () => {
+  const { ctx, writes } = fakeCtx({ model: "swap_request" });
+  const answer = await product.handle(ticketDelivery(), ctx);
+  assert.equal(answer.status, "deferred");
+  assert.ok(!writes.some((w) => w.tool === "subscription_swap"));
+});
+
+test("R10: the created time is read from the common field names, so a second complaint is merged", async () => {
+  const first = { id: "T-1", order_id: "O-1", createdAt: "2026-03-06T09:00:00Z", status: "open" };
+  const { ctx, writes, approvals } = fakeCtx({ model: "missing_item", ticket: { ...TICKET, id: "T-2", created: "2026-03-07T09:00:00Z" }, search: [first] }, "ticket:T-2");
+  const answer = await product.handle({ ...ticketDelivery(), payload: { ticket_id: "T-2", order_id: "O-1" } }, ctx);
+  assert.ok(writes.some((w) => w.tool === "helpdesk_merge"));
+  assert.equal(approvals.length, 0);
+  assert.match(answer.summary, /R10/);
+});
