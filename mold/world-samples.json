@@ -1,0 +1,32 @@
+[
+  {
+    "tool": "kitchen_get_cutoffs",
+    "args": {},
+    "result": {
+      "cutoffs": {
+        "tue": "sun 18:00",
+        "thu": "tue 18:00",
+        "sat": "thu 18:00"
+      },
+      "tz": "Europe/Dublin"
+    }
+  },
+  {
+    "tool": "helpdesk_search",
+    "args": {
+      "query": "Larkspur"
+    },
+    "result": {
+      "ticket_ids": []
+    }
+  },
+  {
+    "tool": "orders_search",
+    "args": {
+      "customer": "Larkspur"
+    },
+    "result": {
+      "order_ids": []
+    }
+  }
+]
