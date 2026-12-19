@@ -744,3 +744,90 @@ describe("merged tickets, remaining charge, swaps, packing report", () => {
     assert.deepEqual(r.writes.map((w) => [w.tool, w.part]), [["kitchen_file_packing_report", "packing-report:2026-W52"]]);
   });
 });
+
+// ---------- R6: report_change_live after a shipped change; the packing report's subject ----------
+
+describe("R6 report_change_live, and the packing report's subject", () => {
+  const LIVE_TOOLS: WorldTool[] = [
+    { name: "subscription_swap", inputSchema: schema(["subscription_id", "id", "order_id", "box"]) },
+    { name: "report_change_live", inputSchema: schema(["change_id", "id", "order_id", "subscription_id", "action"]) },
+  ];
+  const approvedChange = (): DecidedApproval => ({
+    approvalId: "apr-9",
+    decision: "approved",
+    by: "aoife",
+    amountCents: 0,
+    data: {
+      kind: "change_order",
+      rule: "R6",
+      change_id: "CO-1",
+      order_id: "O-1",
+      subscription_id: "S-1",
+      action: "swap",
+      change: { box: "veg" },
+    },
+  });
+
+  function liveRig(tools: WorldTool[], failWrite?: Record<string, Error>) {
+    const writes: { tool: string; args: Record<string, unknown>; part: string }[] = [];
+    const ctx: WorkContext = {
+      productId: "larkspur-pantry-e925a5a7",
+      version: "v1",
+      subject: "change_order:CO-1",
+      virtualNow: "2026-03-08T18:00:00Z",
+      tools: () => tools,
+      tool: (...names) => names.find((n) => tools.some((t) => t.name === n)),
+      read: async () => undefined,
+      write: async (tool, args, part) => {
+        const fail = failWrite?.[tool];
+        if (fail) throw fail;
+        writes.push({ tool, args, part });
+        return { ok: true };
+      },
+      requestApproval: async () => "apr-x",
+      model: async () => "",
+      log: () => {},
+    };
+    return { ctx, writes };
+  }
+
+  test("R6: once approved and shipped, the desk calls report_change_live when the world offers it", async () => {
+    const r = liveRig(LIVE_TOOLS);
+    const answer = await product.approvalDecided!(approvedChange(), r.ctx);
+    assert.deepEqual(r.writes.map((w) => [w.tool, w.part]), [
+      ["subscription_swap", "change-order:ship"],
+      ["report_change_live", "change-order:live"],
+    ]);
+    assert.equal(r.writes[1]?.args.change_id, "CO-1");
+    assert.equal(answer.status, "handled");
+  });
+
+  test("R6: when report_change_live is not offered, the change still ships and a person is asked to call it", async () => {
+    const r = liveRig(LIVE_TOOLS.filter((t) => t.name !== "report_change_live"));
+    const answer = await product.approvalDecided!(approvedChange(), r.ctx);
+    assert.deepEqual(r.writes.map((w) => w.tool), ["subscription_swap"]);
+    assert.equal(answer.status, "deferred");
+    assert.match(answer.summary, /person must call it/);
+  });
+
+  test("R6: a temporary failure calling report_change_live is raised, so the runtime retries it", async () => {
+    const r = liveRig(LIVE_TOOLS, { report_change_live: new Error("503 service unavailable") });
+    await assert.rejects(product.approvalDecided!(approvedChange(), r.ctx), /503/);
+  });
+
+  test("the packing report's subject is the Monday 09:00 run's week; an early or off-day delivery gets its own subject", () => {
+    const at = (virtualNow: string, requestId = "req-x"): Delivery => ({
+      product_id: "larkspur-pantry-e925a5a7",
+      request_id: requestId,
+      kind: "schedule.packing_report",
+      virtual_now: virtualNow,
+      payload: { job: "packing_report" },
+    });
+    // Monday 2026-12-21 09:00 Dublin (GMT): the real run.
+    assert.equal(product.subject!(at("2026-12-21T09:00:00Z")), "schedule.packing_report:2026-W52");
+    // Monday 08:30 Dublin: not due, so it must not claim the week's subject.
+    assert.notEqual(product.subject!(at("2026-12-21T08:30:00Z", "early-1")), "schedule.packing_report:2026-W52");
+    // Sunday of the same ISO week: not due either.
+    assert.notEqual(product.subject!(at("2026-12-20T12:00:00Z", "sun-1")), "schedule.packing_report:2026-W52");
+  });
+});

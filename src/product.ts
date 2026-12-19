@@ -48,6 +48,7 @@ const KITCHEN_NOTICE_CHANNEL = "kitchen";
 
 /** R6: change orders arriving mid-shift. The delivery kind is not in the mold's list; see the summary. */
 const CHANGE_ORDER_KIND = "change_order.arrived";
+const REPORT_LIVE_TOOL = "report_change_live";
 const CHANGE_ACTIONS = ["swap", "skip", "pause", "cancel", "address"] as const;
 type ChangeAction = (typeof CHANGE_ACTIONS)[number];
 /** R6: the world tool that ships each kind of change. Names are from the app's tool list. */
@@ -78,7 +79,11 @@ export const product: Product = {
   subject(delivery) {
     if (delivery.kind === CHANGE_ORDER_KIND) return changeSubject(changeIdOf(delivery));
     if (delivery.kind === "schedule.packing_report") {
-      return `schedule.packing_report:${isoWeek(localTime(delivery.virtual_now, TZ).date)}`;
+      // Only the Monday 09:00 Dublin run files the week's report. Any other delivery (early, or another day)
+      // gets its own subject, so its "nothing filed" answer cannot block the real run for that week.
+      const now = localTime(delivery.virtual_now, TZ);
+      if (now.weekday === "Monday" && now.minutes >= 9 * 60) return `schedule.packing_report:${isoWeek(now.date)}`;
+      return `schedule.packing_report:not-due:${delivery.request_id}`;
     }
     const ticket = str(delivery.payload.ticket_id);
     return ticket ? `ticket:${ticket}` : `${delivery.kind}:${delivery.request_id}`;
@@ -380,12 +385,29 @@ async function settleChangeOrder(approval: DecidedApproval, ctx: WorkContext): P
     if (isTemporary(err)) throw err;
     return handToPerson(`R6 change order ${changeId} was approved but could not be shipped (${message(err)}); handed to a person`);
   }
-  // report_change_live is not in the app's tool list, so the desk cannot call it: a person must.
+  // R6: the desk then calls report_change_live. The app's tool list may not offer it; then a person must.
+  const live = ctx.tool(REPORT_LIVE_TOOL);
+  if (!live) {
+    return {
+      status: "deferred",
+      summary:
+        `R6 change order ${changeId} (${action} on order ${orderId}) approved by ${approval.by ?? "(unknown)"} in ${ACCOUNTS_CHANNEL}; shipped via ${tool}. ` +
+        `${REPORT_LIVE_TOOL} is not a tool this desk is offered, so a person must call it. No money moved.`,
+    };
+  }
+  try {
+    await ctx.write(
+      live,
+      { change_id: changeId, id: changeId, order_id: orderId, subscription_id: subscriptionId, action },
+      "change-order:live",
+    );
+  } catch (err) {
+    if (isTemporary(err)) throw err;
+    return handToPerson(`R6 change order ${changeId} was shipped via ${tool} but ${REPORT_LIVE_TOOL} was refused (${message(err)})`);
+  }
   return {
-    status: "deferred",
-    summary:
-      `R6 change order ${changeId} (${action} on order ${orderId}) approved by ${approval.by ?? "(unknown)"} in ${ACCOUNTS_CHANNEL}; shipped via ${tool}. ` +
-      "report_change_live is not a tool this desk is offered, so a person must call it. No money moved.",
+    status: "handled",
+    summary: `R6 change order ${changeId} (${action} on order ${orderId}) approved by ${approval.by ?? "(unknown)"} in ${ACCOUNTS_CHANNEL}; shipped via ${tool} and ${REPORT_LIVE_TOOL} called. No money moved.`,
   };
 }
 
