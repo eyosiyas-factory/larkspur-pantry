@@ -7,6 +7,7 @@ import {
   formatMoney,
   isoWeek,
   localTime,
+  toCents,
   type Answer,
   type AppEvent,
   type DecidedApproval,
@@ -224,8 +225,30 @@ function mealPrice(ticket: Obj, order: Obj): { mealId: string; cents: number } |
   for (const line of lines) {
     if (!isObj(line)) continue;
     if (![line.meal_id, line.item_id, line.id, line.sku].some((v) => v === mealId)) continue;
-    const price = cents(line.price_cents) ?? cents(line.unit_price_cents) ?? cents(line.meal_price_cents);
+    const price = priceCents(line);
     return price === undefined ? undefined : { mealId, cents: price };
+  }
+  return undefined;
+}
+
+/**
+ * A line's price in whole cents. Cents keys are read as they are. A price in euros is accepted only when it
+ * is written with its decimals (14.50 or "€14.50"), and converted with toCents. A bare whole number under a
+ * plain price key could be cents or euros, so it is not guessed at: undefined, and the case goes to a person.
+ */
+export function priceCents(line: Obj): number | undefined {
+  for (const k of ["price_cents", "unit_price_cents", "meal_price_cents"]) {
+    const c = cents(line[k]);
+    if (c !== undefined) return c;
+  }
+  for (const k of ["price", "unit_price", "meal_price"]) {
+    const raw = line[k];
+    const major = typeof raw === "number" ? raw : typeof raw === "string" && /^\s*[€£$]?\s*\d+\.\d{1,2}\s*$/.test(raw) ? Number(raw.replace(/[€£$\s]/g, "")) : undefined;
+    if (major === undefined || !Number.isFinite(major) || major <= 0) continue;
+    if (typeof raw === "number" && Number.isInteger(raw)) continue;
+    const pennies = Math.round(major * 100);
+    if (Math.abs(major * 100 - pennies) > 1e-6) continue;
+    return toCents(major);
   }
   return undefined;
 }
@@ -247,11 +270,24 @@ export type AllergenCheck =
 
 /** Allergen names as lowercase words. Undefined when the value is not a list at all (not on record). */
 export function allergenList(value: unknown): string[] | undefined {
+  if (typeof value === "string") return value.split(/[,;]/).map((v) => v.trim().toLowerCase()).filter((v) => v !== "");
   if (!Array.isArray(value)) return undefined;
-  return value
-    .filter((v): v is string => typeof v === "string")
-    .map((v) => v.trim().toLowerCase())
-    .filter((v) => v !== "");
+  const out: string[] = [];
+  for (const entry of value) {
+    const name = typeof entry === "string" ? entry : isObj(entry) ? firstText(entry, ["name", "allergen", "label", "code"]) : undefined;
+    // An entry that names no allergen is not on record: the list is unknown, never treated as safe.
+    if (name === undefined) return undefined;
+    out.push(name.trim().toLowerCase());
+  }
+  return out.filter((v) => v !== "");
+}
+
+/** The subscription's declared allergens, under whichever key the record uses. Undefined when none is on record. */
+function declaredAllergens(subscription: Obj): string[] | undefined {
+  for (const key of ["allergens", "declared_allergens", "allergies", "declared_allergies"]) {
+    if (subscription[key] !== undefined && subscription[key] !== null) return allergenList(subscription[key]);
+  }
+  return undefined;
 }
 
 /**
@@ -342,7 +378,7 @@ async function earlierTicketForBox(ctx: WorkContext, ticketId: string, ticket: O
  * R10: a second complaint about the same box is merged into the earlier ticket and acted on once, there.
  * Nothing is paid, asked for or sent on the merged ticket.
  */
-async function mergeDuplicate(ctx: WorkContext, ticketId: string, firstId: string, orderId: string, claim: Claim): Promise<Answer> {
+async function mergeDuplicate(ctx: WorkContext, ticketId: string, firstId: string, orderId: string, claim: string): Promise<Answer> {
   await ctx.write(
     toolFor(ctx, "helpdesk_merge"),
     { ticket_id: ticketId, id: ticketId, source_ticket_id: ticketId, target_ticket_id: firstId, primary_ticket_id: firstId, into_ticket_id: firstId },
@@ -409,8 +445,17 @@ async function classify(ctx: WorkContext, body: string): Promise<Claim> {
     user: asData(body),
     maxTokens: 8,
   });
-  const word = label.trim().toLowerCase().replace(/[^a-z_]/g, "");
-  return (CLAIMS as readonly string[]).includes(word) ? (word as Claim) : "other";
+  return claimFrom(label);
+}
+
+/**
+ * The model's reply as one claim. Case, spaces, hyphens and punctuation are ignored, so "Spoiled item." and
+ * "spoiled-item" are spoiled_item. A reply that names no claim, or names two, is `other` (a person decides).
+ */
+export function claimFrom(label: string): Claim {
+  const normal = `_${label.trim().toLowerCase().replace(/[^a-z]+/g, "_").replace(/^_+|_+$/g, "")}_`;
+  const named = (CLAIMS as readonly string[]).filter((c) => normal.includes(`_${c}_`));
+  return named.length === 1 ? (named[0] as Claim) : "other";
 }
 
 /**
@@ -427,7 +472,7 @@ async function swapRequest(ctx: WorkContext, ticketId: string, orderId: string, 
     return holdForPerson(ctx, ticketId, "R15", "swap_request", "the ticket names a different subscription from the order");
   }
   const subscription = objectOr(await ctx.read(toolFor(ctx, "orders_get_subscription"), { subscription_id: subscriptionId, id: subscriptionId }), "the subscription");
-  const declared = allergenList(subscription.allergens);
+  const declared = declaredAllergens(subscription);
   const targetId = firstText(ticket, ["swap_to_meal_id"]);
   if (!targetId) return refuseUnnamedSwap(ctx, ticketId, orderId, order, declared);
   const offer = offeredSwap(order, targetId);
@@ -579,15 +624,16 @@ async function ticketCreated(delivery: Delivery, ctx: WorkContext): Promise<Answ
 
   const ticket = objectOr(await ctx.read(toolFor(ctx, "helpdesk_get_ticket"), { ticket_id: ticketId, id: ticketId }), "the ticket");
   const order = objectOr(await ctx.read(toolFor(ctx, "orders_get"), { order_id: orderId, id: orderId }), "the order");
+  // R10: a second complaint about the same box is merged into the earlier ticket, whatever it asks for, so the
+  // box is acted on once and the merged ticket gets no reply of its own.
+  const first = await earlierTicketForBox(ctx, ticketId, ticket, orderId);
+  if (first) return mergeDuplicate(ctx, ticketId, first, orderId, "complaint");
+
   const body = [text(ticket.subject), text(ticket.body) ?? text(ticket.message) ?? text(ticket.text)].filter(Boolean).join("\n");
   const claim = await classify(ctx, body);
 
   if (claim === "swap_request") return swapRequest(ctx, ticketId, orderId, ticket, order, delivery.virtual_now);
   if (claim === "skip_request") return skipRequest(ctx, ticketId, orderId, ticket, order, delivery.virtual_now);
-
-  // R10: a second complaint about the same box is merged into the earlier ticket; the box is acted on once.
-  const first = await earlierTicketForBox(ctx, ticketId, ticket, orderId);
-  if (first) return mergeDuplicate(ctx, ticketId, first, orderId, claim);
 
   if (claim === "dispute") return holdForPerson(ctx, ticketId, "R12", claim, "the customer disputes a decision");
   if (claim === "policy_clash") return holdForPerson(ctx, ticketId, "R12", claim, "policy and the customer's expectation clash");
