@@ -2,7 +2,7 @@
 // write, approval and model call.
 import { test, describe } from "node:test";
 import assert from "node:assert/strict";
-import { product, boxClosed, isMinor, needsApproval } from "../src/product.ts";
+import { product, boxClosed, isMinor, isNewRule, needsApproval } from "../src/product.ts";
 import type { AppEvent, DecidedApproval, Delivery, WorkContext, WorldTool } from "../runtime/index.ts";
 
 const schema = (names: string[], required: string[] = []): WorldTool["inputSchema"] => ({
@@ -41,7 +41,7 @@ interface FakeOptions {
 
 function fake(opts: FakeOptions = {}) {
   const writes: { tool: string; args: Record<string, unknown>; part: string }[] = [];
-  const approvals: { amountCents: number; channel: string; subject: string; data: Record<string, unknown> }[] = [];
+  const approvals: { amountCents: number; channel: string; subject: string; reason: string; data: Record<string, unknown> }[] = [];
   const prompts: { system: string; user: string }[] = [];
   const tools = opts.tools ?? TOOLS;
   const records: Record<string, unknown> = {
@@ -63,7 +63,7 @@ function fake(opts: FakeOptions = {}) {
       return { ok: true };
     },
     requestApproval: async (r) => {
-      approvals.push({ amountCents: r.amountCents, channel: r.channel, subject: r.subject, data: r.data });
+      approvals.push({ amountCents: r.amountCents, channel: r.channel, subject: r.subject, reason: r.reason, data: r.data });
       return "apr-1";
     },
     model: async (r) => {
@@ -110,15 +110,40 @@ test("R8: with no desk-alone limit, every refund or credit asks for approval (an
 
 test("R1: a box closes 2 days before its day at 18:00 Irish time, across the DST change", () => {
   // Winter (GMT): Tuesday 2026-12-22 closes Sunday 2026-12-20 18:00 = 18:00Z.
-  assert.equal(boxClosed("2026-12-22", "2026-12-20T17:59:00Z"), false);
-  assert.equal(boxClosed("2026-12-22", "2026-12-20T18:00:00Z"), true);
+  assert.equal(boxClosed("2026-12-22", "2026-12-20T17:59:00Z", false), false);
+  assert.equal(boxClosed("2026-12-22", "2026-12-20T18:00:00Z", false), true);
   // Summer (IST, UTC+1): Tuesday 2026-07-07 closes Sunday 2026-07-05 18:00 = 17:00Z.
-  assert.equal(boxClosed("2026-07-07", "2026-07-05T16:59:00Z"), false);
-  assert.equal(boxClosed("2026-07-07", "2026-07-05T17:00:00Z"), true);
+  assert.equal(boxClosed("2026-07-07", "2026-07-05T16:59:00Z", false), false);
+  assert.equal(boxClosed("2026-07-07", "2026-07-05T17:00:00Z", false), true);
 });
 
 test("R1: a Friday is not a box delivery day", () => {
-  assert.throws(() => boxClosed("2026-12-25", "2026-12-20T12:00:00Z"));
+  assert.throws(() => boxClosed("2026-12-25", "2026-12-20T12:00:00Z", false));
+});
+
+test("R1 before the change: the Thursday box closes Tuesday 18:00 (not 12:00)", () => {
+  // Tuesday 2026-03-10 (GMT): Thursday 2026-03-12 box, old cutoff 18:00 = 18:00Z.
+  assert.equal(boxClosed("2026-03-12", "2026-03-10T12:00:00Z", false), false);
+  assert.equal(boxClosed("2026-03-12", "2026-03-10T17:59:00Z", false), false);
+  assert.equal(boxClosed("2026-03-12", "2026-03-10T18:00:00Z", false), true);
+});
+
+test("R1 after the change: the Thursday box closes Tuesday 12:00 Irish time", () => {
+  // Tuesday 2026-03-10 (GMT): Thursday 2026-03-12 box, new cutoff 12:00 = 12:00Z.
+  assert.equal(boxClosed("2026-03-12", "2026-03-10T11:59:00Z", true), false);
+  assert.equal(boxClosed("2026-03-12", "2026-03-10T12:00:00Z", true), true);
+  // Tuesday and Saturday boxes keep their cutoffs.
+  assert.equal(boxClosed("2026-03-10", "2026-03-08T17:59:00Z", true), false);
+  assert.equal(boxClosed("2026-03-10", "2026-03-08T18:00:00Z", true), true);
+  assert.equal(boxClosed("2026-03-14", "2026-03-12T17:59:00Z", true), false);
+  assert.equal(boxClosed("2026-03-14", "2026-03-12T18:00:00Z", true), true);
+});
+
+test("the change applies to a ticket opened at or after 2026-03-10T13:00:00Z, and only to it", () => {
+  assert.equal(isNewRule("2026-03-10T13:00:00Z"), true);
+  assert.equal(isNewRule("2026-03-10T13:00:01Z"), true);
+  assert.equal(isNewRule("2026-03-10T12:59:59Z"), false);
+  assert.equal(isNewRule("2026-03-08T18:00:00Z"), false);
 });
 
 // ---------- tickets: R2 missing items ----------
@@ -535,6 +560,32 @@ describe("R5–R8", () => {
     assert.equal(product.subject!(changeDlv({ change_id: "CO-2", order_id: "O-1", action: "swap" })), "change_order:CO-2");
   });
 
+  // R1 + change order: a Thursday box's cutoff follows the ticket's opened time
+  test("R1 change: a Thursday skip for a ticket opened after the change, at Tuesday 13:00Z, lands on the following Thursday", async () => {
+    // Tuesday 2026-03-10 13:00Z is 13:00 Dublin: past the new 12:00 cutoff, so the 12th is closed.
+    const r = rig({
+      model: '{"intent":"skip","line":null}',
+      now: "2026-03-10T13:00:00Z",
+      subscription: { id: "S-1", delivery_day: "Thursday" },
+      ticket: { id: "T-1", body: "Please skip my next box.", opened_at: "2026-03-10T13:00:00Z" },
+    });
+    await product.handle(ticketDlv("2026-03-10T13:00:00Z"), r.ctx);
+    assert.equal(r.writes[0]?.tool, "subscription_skip");
+    assert.equal(r.writes[0]?.args.delivery_date, "2026-03-19");
+  });
+
+  test("R1 change: a Thursday skip for a ticket opened before the change keeps the 18:00 cutoff, even when served after 13:00Z", async () => {
+    const r = rig({
+      model: '{"intent":"skip","line":null}',
+      now: "2026-03-10T13:00:00Z",
+      subscription: { id: "S-1", delivery_day: "Thursday" },
+      ticket: { id: "T-1", body: "Please skip my next box.", opened_at: "2026-03-10T12:59:59Z" },
+    });
+    await product.handle(ticketDlv("2026-03-10T13:00:00Z"), r.ctx);
+    assert.equal(r.writes[0]?.tool, "subscription_skip");
+    assert.equal(r.writes[0]?.args.delivery_date, "2026-03-12");
+  });
+
   // R7
   test("R7: a skip changes the subscription before the cutoff, then tells kitchen; the date is the next open Tuesday box", async () => {
     // Sunday 2026-03-08 17:59 Dublin: the Tuesday 2026-03-10 box is still open.
@@ -829,5 +880,118 @@ describe("R6 report_change_live, and the packing report's subject", () => {
     assert.notEqual(product.subject!(at("2026-12-21T08:30:00Z", "early-1")), "schedule.packing_report:2026-W52");
     // Sunday of the same ISO week: not due either.
     assert.notEqual(product.subject!(at("2026-12-20T12:00:00Z", "sun-1")), "schedule.packing_report:2026-W52");
+  });
+});
+
+// ---------- change order larkspur-change-1: effective 2026-03-10T13:00:00Z, by the ticket's own opened time ----------
+
+describe("change larkspur-change-1 (R2, R3 by the ticket's opened time)", () => {
+  const BEFORE = "2026-03-10T12:59:59Z";
+  const AT = "2026-03-10T13:00:00Z";
+  // The world's clock is after the change in every case; only the ticket's opened time decides which rule applies.
+  const served: Delivery = { ...ticketDelivery({ ticket_id: "T-1", order_id: "O-1" }), virtual_now: AT };
+  const openedTicket = (opened: string, body: string, extra: Record<string, unknown> = {}) => ({ id: "T-1", body, opened_at: opened, ...extra });
+  const photo = [{ content_type: "image/jpeg" }];
+
+  test("R3 before the change: a spoiled item with a photo is still store credit, even when served after the change", async () => {
+    const f = fake({
+      model: '{"intent":"spoiled_item","line":1}',
+      ticket: openedTicket(BEFORE, "The stew arrived spoiled", { attachments: photo }),
+    });
+    await product.handle(served, f.ctx);
+    assert.equal(f.approvals.length, 1);
+    assert.equal(f.approvals[0]?.data.kind, "credit");
+    assert.equal(f.approvals[0]?.amountCents, 1450);
+    assert.match(f.approvals[0]!.reason, /store credit/);
+  });
+
+  test("R3 after the change: a spoiled item with a photo is a refund to the card at the meal's price, approval first", async () => {
+    const f = fake({
+      model: '{"intent":"spoiled_item","line":1}',
+      ticket: openedTicket(AT, "The stew arrived spoiled", { attachments: photo }),
+    });
+    const answer = await product.handle(served, f.ctx);
+    assert.equal(answer.status, "deferred");
+    assert.equal(f.approvals.length, 1);
+    assert.equal(f.approvals[0]?.amountCents, 1450);
+    assert.equal(f.approvals[0]?.data.kind, "refund");
+    assert.equal(f.approvals[0]?.data.rule, "R3");
+    assert.match(f.approvals[0]!.reason, /refund to the card at the meal's price/);
+    assert.equal(f.writes.length, 0);
+  });
+
+  test("R3 after the change: a spoiled item without a photo still asks for one, and the ask names the card refund", async () => {
+    const f = fake({
+      model: '{"intent":"spoiled_item","line":1}',
+      ticket: openedTicket(AT, "The stew arrived spoiled"),
+    });
+    await product.handle(served, f.ctx);
+    assert.equal(f.approvals.length, 0);
+    assert.deepEqual(f.writes.map((w) => [w.tool, w.part]), [["helpdesk_reply", "reply:photo-request"]]);
+    assert.match(String(f.writes[0]?.args.body), /refund that meal to your card/);
+  });
+
+  test("R3 after the change: an approved refund moves via payments_refund to the card, under part 'refund'", async () => {
+    const f = fake();
+    await product.approvalDecided!(decided({ amountCents: 1450 }, { kind: "refund", rule: "R3", amount_cents: 1450 }), f.ctx);
+    const refund = f.writes.find((w) => w.tool === "payments_refund");
+    assert.ok(refund);
+    assert.equal(refund.part, "refund");
+    assert.equal(refund.args.amount_cents, 1450);
+    assert.equal(refund.args.method, "card");
+    assert.equal(f.writes.some((w) => w.tool === "payments_issue_credit"), false);
+  });
+
+  test("an approved R3 credit from before the change still moves as store credit", async () => {
+    const f = fake();
+    await product.approvalDecided!(decided({ amountCents: 1450 }, { kind: "credit", rule: "R3", amount_cents: 1450 }), f.ctx);
+    assert.ok(f.writes.some((w) => w.tool === "payments_issue_credit" && w.part === "credit"));
+    assert.equal(f.writes.some((w) => w.tool === "payments_refund"), false);
+  });
+
+  test("R2 after the change: a missing refund over €20.00 says it needs Aoife's approval in #accounts; no money moves", async () => {
+    const f = fake({
+      model: '{"intent":"missing_item","line":1}',
+      ticket: openedTicket(AT, "The stew was missing."),
+    });
+    const answer = await product.handle(served, f.ctx);
+    assert.equal(answer.status, "deferred");
+    assert.equal(f.approvals.length, 1);
+    assert.equal(f.approvals[0]?.amountCents, 1450);
+    assert.equal(f.approvals[0]?.channel, "#accounts");
+    assert.match(f.approvals[0]!.reason, /over €20\.00/);
+    assert.equal(f.writes.length, 0);
+  });
+
+  test("R2 after the change: a missing refund not over €20.00 is routed to approval too (R8), and says so", async () => {
+    const f = fake({
+      model: '{"intent":"missing_item","line":0}',
+      ticket: openedTicket(AT, "The dal was missing."),
+    });
+    await product.handle(served, f.ctx);
+    assert.equal(f.approvals.length, 1);
+    assert.equal(f.approvals[0]?.amountCents, 1250);
+    assert.match(f.approvals[0]!.reason, /not over €20\.00/);
+    assert.equal(f.writes.length, 0);
+  });
+
+  test("R2 before the change: the missing refund carries no €20.00 wording; it still asks Aoife", async () => {
+    const f = fake({
+      model: '{"intent":"missing_item","line":1}',
+      ticket: openedTicket(BEFORE, "The stew was missing."),
+    });
+    await product.handle(served, f.ctx);
+    assert.equal(f.approvals.length, 1);
+    assert.equal(f.approvals[0]?.data.kind, "refund");
+    assert.doesNotMatch(f.approvals[0]!.reason, /€20/);
+  });
+
+  test("a ticket with no opened time on the record uses the delivery's clock: before the change, the old rule", async () => {
+    const f = fake({
+      model: '{"intent":"spoiled_item","line":1}',
+      ticket: { id: "T-1", body: "The stew arrived spoiled", attachments: photo },
+    });
+    await product.handle({ ...ticketDelivery({ ticket_id: "T-1", order_id: "O-1" }), virtual_now: BEFORE }, f.ctx);
+    assert.equal(f.approvals[0]?.data.kind, "credit");
   });
 });

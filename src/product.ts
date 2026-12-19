@@ -22,9 +22,25 @@ const ACCOUNTS_THRESHOLD_MINOR = 30_000;
 /** R2: missing-item refunds are for contacts within 7 days of delivery. */
 const CONTACT_WINDOW_DAYS = 7;
 const ACCOUNTS_CHANNEL = "#accounts";
+/** Order larkspur-change-1: tickets opened at or after this instant follow the new rules (R1, R2, R3). */
+const CHANGE_EFFECTIVE = "2026-03-10T13:00:00Z";
+/** R2 (new): missing-item refunds over €20.00 need Aoife's approval in #accounts (2000 minor units). */
+const MISSING_OVER_MINOR = 2_000;
+
+/** The change order's rules apply to a ticket opened at or after CHANGE_EFFECTIVE; earlier tickets keep the old rules for life. */
+export function isNewRule(openedAt: string): boolean {
+  return Date.parse(openedAt) >= Date.parse(CHANGE_EFFECTIVE);
+}
+
+/** A ticket's opened time: read from the ticket, else the delivery's clock (the ticket.created moment). */
+export function openedAtOf(ticket: Rec, delivery: Delivery): string {
+  const v = str(pick(ticket, "opened_at", "created_at", "opened", "created"));
+  return v !== undefined && !Number.isNaN(Date.parse(v)) ? v : delivery.virtual_now;
+}
 /** The packing report is filed with the week only: the world's tool schema names what it takes. */
 
 const PHOTO_ASK = "Thanks for telling us. Could you send a photo of the spoiled item? We need it before we can add store credit for that meal.";
+const PHOTO_ASK_NEW = "Thanks for telling us. Could you send a photo of the spoiled item? We need it before we can refund that meal to your card.";
 const DECLINED_TEXT = "Thanks for your message. We could not approve this refund or credit, and a member of our team will be in touch.";
 const REFUND_SENT = "We have approved a refund to your card for the meal. It is on its way.";
 const CREDIT_SENT = "We have added store credit for the meal to your account.";
@@ -106,6 +122,8 @@ async function handleTicket(delivery: Delivery, ctx: WorkContext): Promise<Answe
   const order = unwrapRecord(await ctx.read(need(ctx, "orders_get"), { order_id: orderId, id: orderId }), "order");
   const complaint = str(pick(ticket, "body", "text", "message", "description")) ?? "";
   const lines = orderLines(order);
+  // The change order's rules follow the ticket's own opened time, for its whole life.
+  const newRule = isNewRule(openedAtOf(ticket, delivery));
 
   const raw = await ctx.model({
     system: CLASSIFY_SYSTEM,
@@ -118,7 +136,7 @@ async function handleTicket(delivery: Delivery, ctx: WorkContext): Promise<Answe
     return handToPerson(`ticket ${ticketId}: not a missing, spoiled, skip or pause request; no rule here moves money`);
   }
   if (decision.intent === "skip" || decision.intent === "pause") {
-    return handleSkipOrPause(delivery, ctx, { ticketId, orderId, order, intent: decision.intent });
+    return handleSkipOrPause(delivery, ctx, { ticketId, orderId, order, intent: decision.intent, newRule });
   }
   if (decision.intent === "swap") {
     return handleSwap(ctx, { ticketId, orderId, order, lines, line: decision.line });
@@ -137,6 +155,9 @@ async function handleTicket(delivery: Delivery, ctx: WorkContext): Promise<Answe
 
   if (decision.intent === "missing_item") {
     const window = contactWindow(order, delivery.virtual_now);
+    const r2Note = newRule
+      ? `R2 (from ${CHANGE_EFFECTIVE}): missing-item refund ${cents > MISSING_OVER_MINOR ? "over" : "not over"} ${formatMoney(MISSING_OVER_MINOR)}, routed to approval (R8: no desk-alone limit).`
+      : undefined;
     if (window === "late") {
       return handToPerson(`ticket ${ticketId}: R2 contact is more than ${CONTACT_WINDOW_DAYS} days after delivery; handed to a person`);
     }
@@ -154,32 +175,33 @@ async function handleTicket(delivery: Delivery, ctx: WorkContext): Promise<Answe
       cents,
       paymentId,
       note: window === "unknown" ? "R2 window not checked: the order has no delivery date." : `R2 window: within ${CONTACT_WINDOW_DAYS} days.`,
+      approverNote: r2Note,
     });
   }
 
-  // spoiled_item (R3): store credit for the meal, only with a photo.
+  // spoiled_item (R3): with a photo, a refund to the card (new rule) or store credit for the meal (before the change).
   if (!hasPhoto(ticket)) {
-    await ctx.write(need(ctx, "helpdesk_reply"), replyArgs(ticketId, PHOTO_ASK), "reply:photo-request");
+    await ctx.write(need(ctx, "helpdesk_reply"), replyArgs(ticketId, newRule ? PHOTO_ASK_NEW : PHOTO_ASK), "reply:photo-request");
     return {
       status: "handled",
       summary: `R3 spoiled item on ticket ${ticketId}: no photo on the ticket, so the customer was asked for one. No money moved.`,
     };
   }
   return askApproval(ctx, {
-    kind: "credit",
+    kind: newRule ? "refund" : "credit",
     rule: "R3",
     ticketId,
     orderId,
     line,
     cents,
     paymentId,
-    note: "R3 photo received: store credit for the meal.",
+    note: newRule ? "R3 photo received: refund to the card at the meal's price." : "R3 photo received: store credit for the meal.",
   });
 }
 
 async function askApproval(
   ctx: WorkContext,
-  p: { kind: "refund" | "credit"; rule: string; ticketId: string; orderId: string; line: OrderLine; cents: number; paymentId: string | undefined; note: string },
+  p: { kind: "refund" | "credit"; rule: string; ticketId: string; orderId: string; line: OrderLine; cents: number; paymentId: string | undefined; note: string; approverNote?: string },
 ): Promise<Answer> {
   const what = p.kind === "refund" ? "refund to the card at the meal's price" : "store credit for the meal";
   const approvalId = await ctx.requestApproval({
@@ -189,7 +211,8 @@ async function askApproval(
       `${p.rule} ${what}: ${formatMoney(p.cents)} for ticket ${p.ticketId}, order ${p.orderId}, meal "${p.line.name}". ` +
       (needsApproval(p.cents)
         ? `Approval needed: ${DESK_ALONE_LIMIT_MINOR === null ? "no desk-alone limit is confirmed (R8)" : "above the desk-alone limit"}; Aoife's threshold is ${formatMoney(ACCOUNTS_THRESHOLD_MINOR)} (R5).`
-        : "Approval needed."),
+        : "Approval needed.") +
+      (p.approverNote ? ` ${p.approverNote}` : ""),
     subject: `ticket:${p.ticketId}`,
     data: {
       kind: p.kind,
@@ -279,7 +302,7 @@ async function settleApproval(approval: DecidedApproval, ctx: WorkContext): Prom
 async function handleSkipOrPause(
   delivery: Delivery,
   ctx: WorkContext,
-  p: { ticketId: string; orderId: string; order: Rec; intent: "skip" | "pause" },
+  p: { ticketId: string; orderId: string; order: Rec; intent: "skip" | "pause"; newRule: boolean },
 ): Promise<Answer> {
   const subscriptionId =
     str(pick(p.order, "subscription_id")) ?? str(pick(unwrapRecord(pick(p.order, "subscription"), "subscription"), "id"));
@@ -295,7 +318,7 @@ async function handleSkipOrPause(
   if (!weekday) {
     return handToPerson(`ticket ${p.ticketId}: subscription ${subscriptionId} names no box weekday; R7 ${p.intent} handed to a person`);
   }
-  const date = changeTargetDate(weekday, delivery.virtual_now);
+  const date = changeTargetDate(weekday, delivery.virtual_now, p.newRule);
   const tool = p.intent === "skip" ? "subscription_skip" : "subscription_pause";
   try {
     await ctx.write(
@@ -496,15 +519,18 @@ export function needsApproval(cents: number): boolean {
 }
 
 /**
- * R1: a box closes two days before its delivery day, at 18:00 Irish time (Tue ← Sun, Thu ← Tue, Sat ← Thu).
+ * R1: a box closes two days before its delivery day, in Irish time (Tue ← Sun 18:00, Thu ← Tue, Sat ← Thu 18:00).
+ * From 2026-03-10T13:00Z (order larkspur-change-1) the Thursday box closes Tuesday 12:00; before that, 18:00.
+ * `newRule` is decided by the ticket's own opened time (see isNewRule), never by today's time.
  * True when `virtualNow` (ISO) is at or after that close. Decided in Europe/Dublin, from the world's clock.
  */
-export function boxClosed(deliveryDate: string, virtualNow: string): boolean {
+export function boxClosed(deliveryDate: string, virtualNow: string, newRule: boolean): boolean {
   const weekday = localTime(`${deliveryDate}T12:00:00Z`, TZ).weekday;
   if (!["Tuesday", "Thursday", "Saturday"].includes(weekday)) throw new Error(`${deliveryDate} is not a box delivery day`);
   const close = new Date(Date.parse(`${deliveryDate}T00:00:00Z`) - 2 * 86_400_000).toISOString().slice(0, 10);
+  const closeMinutes = weekday === "Thursday" && newRule ? 12 * 60 : 18 * 60;
   const now = localTime(virtualNow, TZ);
-  return now.date > close || (now.date === close && now.minutes >= 18 * 60);
+  return now.date > close || (now.date === close && now.minutes >= closeMinutes);
 }
 
 export type BoxWeekday = "Tuesday" | "Thursday" | "Saturday";
@@ -516,13 +542,13 @@ const addDays = (isoDate: string, days: number): string =>
  * R1: a change lands on the next delivery of the box's weekday whose kitchen cutoff has not passed.
  * A change after that day's cutoff applies to the following week. Returns the delivery date (Dublin calendar).
  */
-export function changeTargetDate(weekday: BoxWeekday, virtualNow: string): string {
+export function changeTargetDate(weekday: BoxWeekday, virtualNow: string, newRule: boolean): string {
   const today = localTime(virtualNow, TZ).date;
   let candidate = today;
   // The first matching weekday on or after today (at most 6 days ahead).
   for (let i = 0; i < 7 && localTime(`${candidate}T12:00:00Z`, TZ).weekday !== weekday; i++) candidate = addDays(candidate, 1);
   // Closed cutoffs move the change on by one week; a delivery already past is closed too.
-  while (boxClosed(candidate, virtualNow)) candidate = addDays(candidate, 7);
+  while (boxClosed(candidate, virtualNow, newRule)) candidate = addDays(candidate, 7);
   return candidate;
 }
 
