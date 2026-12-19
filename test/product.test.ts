@@ -310,20 +310,21 @@ const reportDelivery = (virtualNow: string): Delivery => ({
   payload: { job: "packing_report" },
 });
 
-test("the packing report is not filed until Declan confirms its fields: the desk asks in the kitchen channel", async () => {
+test("the packing report is filed once for the week, under the week's part", async () => {
   // 2026-12-21 09:00 GMT is Monday 09:00 in Dublin.
   const f = fake();
   const answer = await product.handle(reportDelivery("2026-12-21T09:00:00Z"), f.ctx);
-  assert.equal(answer.status, "deferred");
-  assert.deepEqual(f.writes.map((w) => [w.tool, w.part]), [["teamchat_post", "ask:report-fields:2026-W52"]]);
-  assert.equal(f.writes.some((w) => w.tool === "kitchen_file_packing_report"), false);
+  assert.equal(answer.status, "handled");
+  assert.deepEqual(f.writes.map((w) => [w.tool, w.part]), [["kitchen_file_packing_report", "packing-report:2026-W52"]]);
+  assert.deepEqual(f.writes[0]?.args, { week: "2026-W52" });
 });
 
 test("Monday in Dublin is decided in Dublin time: 08:30Z in July is 09:30 Monday, so the job runs", async () => {
   const f = fake();
   const answer = await product.handle(reportDelivery("2026-07-06T08:30:00Z"), f.ctx);
-  assert.equal(answer.status, "deferred");
+  assert.equal(answer.status, "handled");
   assert.equal(f.writes.length, 1);
+  assert.equal(f.writes[0]?.tool, "kitchen_file_packing_report");
 });
 
 test("before 09:00 Irish time on Monday, nothing happens", async () => {
@@ -598,5 +599,148 @@ describe("R5–R8", () => {
     });
     await product.handle(ticketDlv("2026-03-08T17:59:00Z"), r.ctx);
     assert.equal(r.writes[0]?.args.delivery_date, "2026-03-10");
+  });
+});
+
+// ---------- merged tickets (R1), refunds against what is still charged (R2), swaps (R4), packing report once ----------
+
+describe("merged tickets, remaining charge, swaps, packing report", () => {
+  const decide = (intent: string, line: number | null): string => JSON.stringify({ intent, line });
+  const LIMIT_TOOLS: WorldTool[] = [
+    { name: "helpdesk_get_ticket", inputSchema: schema(["ticket_id", "id"]) },
+    { name: "orders_get", inputSchema: schema(["order_id", "id"]) },
+    { name: "helpdesk_reply", inputSchema: schema(["ticket_id", "body", "text", "message"]) },
+    { name: "payments_get", inputSchema: schema(["payment_id", "id", "order_id"]) },
+    { name: "payments_refund", inputSchema: schema(["order_id", "amount_cents", "payment_id", "method", "reason"]) },
+    { name: "kitchen_file_packing_report", inputSchema: schema(["week"]) },
+  ];
+  const PRICED_ORDER = {
+    id: "O-1",
+    delivery_date: "2026-03-06",
+    payment_id: "pay_1",
+    items: [
+      { id: "L1", name: "Lentil dal", price_cents: 1250, ingredients: ["lentils", "onion"] },
+      { id: "L2", name: "Peanut curry", price_cents: 1450, ingredients: ["peanut", "coconut"] },
+    ],
+  };
+
+  function limitRig(opts: { ticket?: Record<string, unknown>; order?: Record<string, unknown>; payment?: Record<string, unknown>; model?: string } = {}) {
+    const writes: { tool: string; args: Record<string, unknown>; part: string }[] = [];
+    const approvals: { amountCents: number; data: Record<string, unknown> }[] = [];
+    const records: Record<string, unknown> = {
+      helpdesk_get_ticket: { ticket: opts.ticket ?? { id: "T-1", body: "The dal was missing." } },
+      orders_get: { order: opts.order ?? PRICED_ORDER },
+      payments_get: opts.payment ? { payment: opts.payment } : undefined,
+    };
+    const ctx: WorkContext = {
+      productId: "larkspur-pantry-e925a5a7",
+      version: "v1",
+      subject: "ticket:T-1",
+      virtualNow: "2026-03-08T18:00:00Z",
+      tools: () => LIMIT_TOOLS,
+      tool: (...names) => names.find((n) => LIMIT_TOOLS.some((t) => t.name === n)),
+      read: async (tool) => records[tool],
+      write: async (tool, args, part) => {
+        writes.push({ tool, args, part });
+        return { ok: true };
+      },
+      requestApproval: async (r) => {
+        approvals.push({ amountCents: r.amountCents, data: r.data });
+        return "apr-1";
+      },
+      model: async () => opts.model ?? decide("missing_item", 0),
+      log: () => {},
+    };
+    return { ctx, writes, approvals };
+  }
+
+  const limitTicket = (): Delivery => ({
+    product_id: "larkspur-pantry-e925a5a7",
+    request_id: "req-1",
+    kind: "ticket.created",
+    virtual_now: "2026-03-08T18:00:00Z",
+    payload: { ticket_id: "T-1", order_id: "O-1" },
+  });
+
+  const approvedRefund = (amountCents: number): DecidedApproval => ({
+    approvalId: "apr-1",
+    decision: "approved",
+    by: "aoife",
+    amountCents,
+    data: { kind: "refund", rule: "R2", ticket_id: "T-1", order_id: "O-1", amount_cents: amountCents, payment_id: "pay_1" },
+  });
+
+  test("R1: a ticket merged into another gets no reply, no write and no approval", async () => {
+    const r = limitRig({ ticket: { id: "T-1", body: "The dal was missing.", merged_into: "T-9" } });
+    const answer = await product.handle(limitTicket(), r.ctx);
+    assert.equal(answer.status, "handled");
+    assert.equal(r.writes.length, 0);
+    assert.equal(r.approvals.length, 0);
+  });
+
+  test("R1: a merged ticket (status 'merged') gets no reply on a settled refund event", async () => {
+    const r = limitRig({ ticket: { id: "T-1", status: "merged" } });
+    const event: AppEvent = { type: "refund.settled", data: { refund_id: "rf_1", ticket_id: "T-1" } };
+    await product.event!(event, r.ctx);
+    assert.equal(r.writes.length, 0);
+  });
+
+  test("R1: an approved refund on a merged ticket moves no money and sends nothing", async () => {
+    const r = limitRig({ ticket: { id: "T-1", merged_into: "T-9" } });
+    await product.approvalDecided!(approvedRefund(1250), r.ctx);
+    assert.equal(r.writes.length, 0);
+  });
+
+  test("R2: a refund larger than the remaining charged amount is not attempted and not approved", async () => {
+    const r = limitRig({ payment: { charged_cents: 1000, refunded_cents: 0 } });
+    const answer = await product.handle(limitTicket(), r.ctx);
+    assert.equal(answer.status, "deferred");
+    assert.equal(r.approvals.length, 0);
+    assert.equal(r.writes.length, 0);
+    assert.match(answer.summary, /not attempted/);
+  });
+
+  test("R2: a refund within the remaining charged amount still asks for approval", async () => {
+    const r = limitRig({ payment: { charged_cents: 5000, refunded_cents: 1000 } });
+    await product.handle(limitTicket(), r.ctx);
+    assert.equal(r.approvals.length, 1);
+    assert.equal(r.approvals[0]?.amountCents, 1250);
+  });
+
+  test("R2: on approval, a refund above what is still charged is not moved", async () => {
+    const r = limitRig({ payment: { remaining_cents: 1000 } });
+    const answer = await product.approvalDecided!(approvedRefund(1250), r.ctx);
+    assert.equal(answer.status, "deferred");
+    assert.equal(r.writes.some((w) => w.tool === "payments_refund"), false);
+  });
+
+  test("R4: a swap to a meal containing a recorded allergen is refused and the customer is told; no swap is made", async () => {
+    const order = { ...PRICED_ORDER, allergens: ["peanut"] };
+    const r = limitRig({ order, model: decide("swap", 1), ticket: { id: "T-1", body: "Swap my box to the peanut curry." } });
+    const answer = await product.handle(limitTicket(), r.ctx);
+    assert.equal(answer.status, "handled");
+    assert.deepEqual(r.writes.map((w) => [w.tool, w.part]), [["helpdesk_reply", "reply:swap-refused"]]);
+    assert.match(answer.summary, /R4/);
+  });
+
+  test("R4: a swap to a meal with no recorded allergen is not made by the desk; a person takes it", async () => {
+    const order = { ...PRICED_ORDER, allergens: ["peanut"] };
+    const r = limitRig({ order, model: decide("swap", 0), ticket: { id: "T-1", body: "Swap my box to the dal." } });
+    const answer = await product.handle(limitTicket(), r.ctx);
+    assert.equal(answer.status, "deferred");
+    assert.equal(r.writes.length, 0);
+  });
+
+  test("the packing report is filed once for the week, under the week's part", async () => {
+    const r = limitRig();
+    const delivery: Delivery = {
+      product_id: "larkspur-pantry-e925a5a7",
+      request_id: "req-report",
+      kind: "schedule.packing_report",
+      virtual_now: "2026-12-21T09:00:00Z",
+      payload: { job: "packing_report" },
+    };
+    await product.handle(delivery, r.ctx);
+    assert.deepEqual(r.writes.map((w) => [w.tool, w.part]), [["kitchen_file_packing_report", "packing-report:2026-W52"]]);
   });
 });
