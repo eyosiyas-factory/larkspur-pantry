@@ -155,9 +155,10 @@ async function handleTicket(delivery: Delivery, ctx: WorkContext): Promise<Answe
 
   if (decision.intent === "missing_item") {
     const window = contactWindow(order, delivery.virtual_now);
-    const r2Note = newRule
-      ? `R2 (from ${CHANGE_EFFECTIVE}): missing-item refund ${cents > MISSING_OVER_MINOR ? "over" : "not over"} ${formatMoney(MISSING_OVER_MINOR)}, routed to approval (R8: no desk-alone limit).`
-      : undefined;
+    const r2Note =
+      newRule && cents > MISSING_OVER_MINOR
+        ? `R2 (from ${CHANGE_EFFECTIVE}): missing-item refund over ${formatMoney(MISSING_OVER_MINOR)} needs Aoife's approval.`
+        : undefined;
     if (window === "late") {
       return handToPerson(`ticket ${ticketId}: R2 contact is more than ${CONTACT_WINDOW_DAYS} days after delivery; handed to a person`);
     }
@@ -165,6 +166,18 @@ async function handleTicket(delivery: Delivery, ctx: WorkContext): Promise<Answe
     const remaining = await remainingCents(ctx, orderId, paymentId);
     if (remaining !== undefined && cents > remaining) {
       return handToPerson(`ticket ${ticketId}: R2 refund of ${formatMoney(cents)} is more than the ${formatMoney(remaining)} still charged; not attempted`);
+    }
+    // R2 (new rule): a missing-item refund at or under €20.00 is paid to the card by the desk, with no approval.
+    if (paidByDesk({ kind: "refund", missing: true, cents, newRule })) {
+      const moved = await moveMoney(ctx, { kind: "refund", rule: "R2", ticketId, orderId, cents, paymentId, lead: "was due" });
+      if (!moved.moved) return moved.answer;
+      await ctx.write(need(ctx, "helpdesk_reply"), replyArgs(ticketId, REFUND_SENT), "reply:refund-sent");
+      return {
+        status: "handled",
+        summary:
+          `R2 missing-item refund of ${formatMoney(cents)} on ticket ${ticketId} (meal "${line.name}", order ${orderId}) paid to the card by the desk: ` +
+          `at or under ${formatMoney(MISSING_OVER_MINOR)} from ${CHANGE_EFFECTIVE}, so no approval is needed. Moved via payments_refund; the customer was told.`,
+      };
     }
     return askApproval(ctx, {
       kind: "refund",
@@ -268,23 +281,9 @@ async function settleApproval(approval: DecidedApproval, ctx: WorkContext): Prom
     }
   }
 
-  const tool = kind === "refund" ? "payments_refund" : "payments_issue_credit";
-  try {
-    await ctx.write(
-      need(ctx, tool),
-      {
-        ...moneyArgs(ctx, tool, cents),
-        order_id: orderId,
-        payment_id: str(d.payment_id),
-        method: kind === "refund" ? "card" : undefined,
-        reason: `${rule} ${kind} for ticket ${ticketId}`,
-      },
-      kind,
-    );
-  } catch (err) {
-    if (isTemporary(err)) throw err; // the runtime retries; the key makes a repeat harmless
-    return handToPerson(`${rule} ${kind} of ${formatMoney(cents)} was approved but could not be moved (${message(err)}); handed to a person`);
-  }
+  const moved = await moveMoney(ctx, { kind, rule, ticketId, orderId, cents, paymentId: str(d.payment_id), lead: "was approved but" });
+  if (!moved.moved) return moved.answer;
+  const tool = moneyTool(kind);
   await ctx.write(need(ctx, "helpdesk_reply"), replyArgs(ticketId, kind === "refund" ? REFUND_SENT : CREDIT_SENT), `reply:${kind}-sent`);
   return {
     status: "handled",
@@ -398,6 +397,17 @@ async function settleChangeOrder(approval: DecidedApproval, ctx: WorkContext): P
   }
   const tool = SHIP_TOOL[action];
   const subscriptionId = str(d.subscription_id);
+  // R4: a swap puts a meal into the box; that meal must not contain a recorded allergen. Checked before anything ships.
+  if (action === "swap") {
+    let refusal: string | undefined;
+    try {
+      refusal = await swapAllergenRefusal(ctx, orderId, recordOf(d.change));
+    } catch (err) {
+      if (isTemporary(err)) throw err;
+      refusal = `the order could not be read (${message(err)})`;
+    }
+    if (refusal) return handToPerson(`R6 change order ${changeId} (swap on order ${orderId}) was approved but not shipped: ${refusal}`);
+  }
   try {
     await ctx.write(
       need(ctx, tool),
@@ -484,7 +494,18 @@ async function handlePackingReport(delivery: Delivery, ctx: WorkContext): Promis
   }
   // Filed once per week: the subject and the write's part are both the ISO week.
   const week = isoWeek(now.date);
-  await ctx.write(need(ctx, "kitchen_file_packing_report"), { week }, `packing-report:${week}`);
+  // Confirm the report's fields against the world's tool schema before filing: the desk fills only what it names.
+  const tool = need(ctx, "kitchen_file_packing_report");
+  const schema = ctx.tools().find((t) => t.name === tool)?.inputSchema ?? {};
+  const fields: Rec = { week };
+  const unnamed = Object.keys(fields).filter((k) => !(k in (schema.properties ?? {})));
+  const unsupplied = (schema.required ?? []).filter((r) => !(r in fields));
+  if (unnamed.length > 0 || unsupplied.length > 0) {
+    return handToPerson(
+      `schedule.packing_report ${week}: the report fields are not confirmed (the world's tool needs ${[...unsupplied, ...unnamed].join(", ") || "other fields"}); nothing filed`,
+    );
+  }
+  await ctx.write(tool, fields, `packing-report:${week}`);
   return { status: "handled", summary: `schedule.packing_report ${week}: packing report filed once via kitchen_file_packing_report (Monday 09:00 Dublin job).` };
 }
 
@@ -516,6 +537,86 @@ export function isMinor(v: unknown): v is number {
 /** R8 + R5: with no desk-alone limit confirmed, every refund or credit asks first. */
 export function needsApproval(cents: number): boolean {
   return DESK_ALONE_LIMIT_MINOR === null || cents >= ACCOUNTS_THRESHOLD_MINOR;
+}
+
+/**
+ * R2 (new rule) is the only desk-alone figure the mold states: a missing-item refund at or under €20.00
+ * is paid to the card by the desk. Everything else (credits, spoiled-item refunds, old-rule tickets,
+ * anything over €20.00 or at/above €300.00) asks Aoife first, as R8 and R5 require.
+ */
+export function paidByDesk(p: { kind: "refund" | "credit"; missing: boolean; cents: number; newRule: boolean }): boolean {
+  return p.kind === "refund" && p.missing && p.newRule && p.cents <= MISSING_OVER_MINOR && p.cents < ACCOUNTS_THRESHOLD_MINOR;
+}
+
+const moneyTool = (kind: "refund" | "credit"): string => (kind === "refund" ? "payments_refund" : "payments_issue_credit");
+
+/**
+ * Move one refund or credit through the world's money tool, under the stable part `kind` so a retry
+ * repeats nothing. A temporary failure is raised (the runtime retries it); a refusal is handed to a person.
+ */
+async function moveMoney(
+  ctx: WorkContext,
+  p: { kind: "refund" | "credit"; rule: string; ticketId: string; orderId: string; cents: number; paymentId: string | undefined; lead: string },
+): Promise<{ moved: true } | { moved: false; answer: Answer }> {
+  const tool = moneyTool(p.kind);
+  try {
+    await ctx.write(
+      need(ctx, tool),
+      {
+        ...moneyArgs(ctx, tool, p.cents),
+        order_id: p.orderId,
+        payment_id: p.paymentId,
+        method: p.kind === "refund" ? "card" : undefined,
+        reason: `${p.rule} ${p.kind} for ticket ${p.ticketId}`,
+      },
+      p.kind,
+    );
+  } catch (err) {
+    if (isTemporary(err)) throw err; // the runtime retries; the key makes a repeat harmless
+    return { moved: false, answer: handToPerson(`${p.rule} ${p.kind} of ${formatMoney(p.cents)} ${p.lead} could not be moved (${message(err)})`) };
+  }
+  return { moved: true };
+}
+
+/**
+ * R4 for a swap change order: the meal(s) it puts in the box must pass packDecision against the customer's
+ * recorded allergens. Returns the refusal, or undefined when the swap may ship. Fails closed.
+ */
+async function swapAllergenRefusal(ctx: WorkContext, orderId: string, change: Rec): Promise<string | undefined> {
+  const read = ctx.tool("orders_get");
+  if (!read) return "R4: the order cannot be read, so its allergens cannot be checked";
+  const order = unwrapRecord(await ctx.read(read, { order_id: orderId, id: orderId }), "order");
+  const allergens = recordedAllergens(order);
+  if (allergens.length === 0) return undefined;
+  const names = namedMeals(change);
+  if (names.length === 0) return "R4: the swap names no meal, so its ingredients cannot be confirmed free of the customer's allergens";
+  const lines = orderLines(order);
+  for (const name of names) {
+    const key = name.trim().toLowerCase();
+    const line = lines.find((l) => (l.id !== undefined && l.id.toLowerCase() === key) || l.name.trim().toLowerCase() === key);
+    if (!line) return `R4: the swapped-in meal "${name}" is not on order ${orderId}`;
+    const decision = packDecision({ name: line.name, ingredients: mealIngredients(line.raw) }, allergens);
+    if (!decision.pack) return decision.reason;
+  }
+  return undefined;
+}
+
+/** The meal names or ids a change order puts into the box, read from the change's own fields. */
+function namedMeals(change: Rec): string[] {
+  const out: string[] = [];
+  for (const key of ["meal", "meal_name", "meal_id", "line_id", "name", "item"]) {
+    const v = str(change[key]);
+    if (v !== undefined) out.push(v);
+  }
+  for (const key of ["meals", "items", "add"]) {
+    const list = change[key];
+    if (!Array.isArray(list)) continue;
+    for (const x of list) {
+      const v = typeof x === "string" ? str(x) : isRec(x) ? str(pick(x, "name", "id", "line_id")) : undefined;
+      if (v !== undefined) out.push(v);
+    }
+  }
+  return [...new Set(out)];
 }
 
 /**

@@ -800,6 +800,7 @@ describe("merged tickets, remaining charge, swaps, packing report", () => {
 
 describe("R6 report_change_live, and the packing report's subject", () => {
   const LIVE_TOOLS: WorldTool[] = [
+    { name: "orders_get", inputSchema: schema(["order_id", "id"]) },
     { name: "subscription_swap", inputSchema: schema(["subscription_id", "id", "order_id", "box"]) },
     { name: "report_change_live", inputSchema: schema(["change_id", "id", "order_id", "subscription_id", "action"]) },
   ];
@@ -828,7 +829,7 @@ describe("R6 report_change_live, and the packing report's subject", () => {
       virtualNow: "2026-03-08T18:00:00Z",
       tools: () => tools,
       tool: (...names) => names.find((n) => tools.some((t) => t.name === n)),
-      read: async () => undefined,
+      read: async (tool) => (tool === "orders_get" ? { order: { id: "O-1", items: [{ id: "L1", name: "Veg box", ingredients: ["carrot"] }] } } : undefined),
       write: async (tool, args, part) => {
         const fail = failWrite?.[tool];
         if (fail) throw fail;
@@ -950,29 +951,35 @@ describe("change larkspur-change-1 (R2, R3 by the ticket's opened time)", () => 
   });
 
   test("R2 after the change: a missing refund over €20.00 says it needs Aoife's approval in #accounts; no money moves", async () => {
+    const order = { ...ORDER, items: [{ id: "L1", name: "Lentil dal", price_cents: 1250 }, { id: "L9", name: "Seafood paella", price_cents: 2400 }] };
     const f = fake({
+      order,
       model: '{"intent":"missing_item","line":1}',
-      ticket: openedTicket(AT, "The stew was missing."),
+      ticket: openedTicket(AT, "The paella was missing."),
     });
     const answer = await product.handle(served, f.ctx);
     assert.equal(answer.status, "deferred");
     assert.equal(f.approvals.length, 1);
-    assert.equal(f.approvals[0]?.amountCents, 1450);
+    assert.equal(f.approvals[0]?.amountCents, 2400);
     assert.equal(f.approvals[0]?.channel, "#accounts");
     assert.match(f.approvals[0]!.reason, /over €20\.00/);
     assert.equal(f.writes.length, 0);
   });
 
-  test("R2 after the change: a missing refund not over €20.00 is routed to approval too (R8), and says so", async () => {
+  test("R2 after the change: a missing refund not over €20.00 is paid to the card directly; no approval", async () => {
     const f = fake({
       model: '{"intent":"missing_item","line":0}',
       ticket: openedTicket(AT, "The dal was missing."),
     });
-    await product.handle(served, f.ctx);
-    assert.equal(f.approvals.length, 1);
-    assert.equal(f.approvals[0]?.amountCents, 1250);
-    assert.match(f.approvals[0]!.reason, /not over €20\.00/);
-    assert.equal(f.writes.length, 0);
+    const answer = await product.handle(served, f.ctx);
+    assert.equal(f.approvals.length, 0);
+    const refund = f.writes.find((w) => w.tool === "payments_refund");
+    assert.ok(refund);
+    assert.equal(refund.part, "refund");
+    assert.equal(refund.args.amount_cents, 1250);
+    assert.equal(refund.args.method, "card");
+    assert.equal(answer.status, "handled");
+    assert.match(answer.summary, /R2/);
   });
 
   test("R2 before the change: the missing refund carries no €20.00 wording; it still asks Aoife", async () => {
