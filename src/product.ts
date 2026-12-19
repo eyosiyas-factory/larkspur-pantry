@@ -278,6 +278,68 @@ export function boxClosed(deliveryDate: string, virtualNow: string): boolean {
   return now.date > close || (now.date === close && now.minutes >= 18 * 60);
 }
 
+export type BoxWeekday = "Tuesday" | "Thursday" | "Saturday";
+
+const addDays = (isoDate: string, days: number): string =>
+  new Date(Date.parse(`${isoDate}T00:00:00Z`) + days * 86_400_000).toISOString().slice(0, 10);
+
+/**
+ * R1: a change lands on the next delivery of the box's weekday whose kitchen cutoff has not passed.
+ * A change after that day's cutoff applies to the following week. Returns the delivery date (Dublin calendar).
+ */
+export function changeTargetDate(weekday: BoxWeekday, virtualNow: string): string {
+  const today = localTime(virtualNow, TZ).date;
+  let candidate = today;
+  // The first matching weekday on or after today (at most 6 days ahead).
+  for (let i = 0; i < 7 && localTime(`${candidate}T12:00:00Z`, TZ).weekday !== weekday; i++) candidate = addDays(candidate, 1);
+  // Closed cutoffs move the change on by one week; a delivery already past is closed too.
+  while (boxClosed(candidate, virtualNow)) candidate = addDays(candidate, 7);
+  return candidate;
+}
+
+/** R4: the customer's recorded allergens, read leniently from an order or customer record (no sample shows the field). */
+export function recordedAllergens(order: Rec): string[] {
+  const customer = unwrapRecord(pick(order, "customer"), "customer");
+  const raw = pick(order, "allergens") ?? pick(customer, "allergens", "allergies");
+  return normalizeList(raw);
+}
+
+/** R4: the ingredients of one meal, or undefined when the record does not list them (then nothing can be confirmed). */
+export function mealIngredients(line: Rec): string[] | undefined {
+  const raw = pick(line, "ingredients", "allergens", "contains");
+  if (raw === undefined) return undefined;
+  return normalizeList(raw);
+}
+
+export interface PackDecision {
+  pack: boolean;
+  reason: string;
+}
+
+/**
+ * R4: never pack a meal containing a customer's recorded allergen. A meal whose ingredients are not
+ * recorded cannot be confirmed safe, so it is not packed when the customer has any recorded allergen.
+ */
+export function packDecision(meal: { name: string; ingredients: string[] | undefined }, allergens: string[]): PackDecision {
+  const avoid = normalizeList(allergens);
+  if (avoid.length === 0) return { pack: true, reason: "R4: the customer has no recorded allergen" };
+  if (meal.ingredients === undefined) {
+    return { pack: false, reason: `R4: "${meal.name}" has no recorded ingredients, so it cannot be confirmed free of the customer's allergens` };
+  }
+  const ingredients = normalizeList(meal.ingredients);
+  const hits = avoid.filter((a) => ingredients.some((i) => i === a || i.includes(a)));
+  if (hits.length > 0) return { pack: false, reason: `R4: "${meal.name}" contains a recorded allergen (${hits.join(", ")}); never packed` };
+  return { pack: true, reason: `R4: "${meal.name}" contains no recorded allergen` };
+}
+
+function normalizeList(v: unknown): string[] {
+  const items = Array.isArray(v) ? v : typeof v === "string" ? v.split(",") : [];
+  return items
+    .map((x) => (typeof x === "string" ? x : isRec(x) ? str(pick(x, "name", "label")) ?? "" : ""))
+    .map((x) => x.trim().toLowerCase().replace(/\s+/g, " "))
+    .filter((x) => x !== "");
+}
+
 function contactWindow(order: Rec, virtualNow: string): "ok" | "late" | "unknown" {
   const delivered = str(pick(order, "delivery_date", "delivered_on", "delivery_day"));
   if (!delivered || !/^\d{4}-\d{2}-\d{2}/.test(delivered)) return "unknown";
