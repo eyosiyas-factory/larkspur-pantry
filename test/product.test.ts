@@ -2,7 +2,7 @@
 // write, approval and model call.
 import { test, describe } from "node:test";
 import assert from "node:assert/strict";
-import { product, boxClosed, isMinor, isNewRule, needsApproval } from "../src/product.ts";
+import { product, boxClosed, eurosToCents, isMinor, isNewRule, linePriceCents, needsApproval } from "../src/product.ts";
 import type { AppEvent, DecidedApproval, Delivery, WorkContext, WorldTool } from "../runtime/index.ts";
 
 const schema = (names: string[], required: string[] = []): WorldTool["inputSchema"] => ({
@@ -1000,5 +1000,106 @@ describe("change larkspur-change-1 (R2, R3 by the ticket's opened time)", () => 
     });
     await product.handle({ ...ticketDelivery({ ticket_id: "T-1", order_id: "O-1" }), virtual_now: BEFORE }, f.ctx);
     assert.equal(f.approvals[0]?.data.kind, "credit");
+  });
+});
+
+// ---------- the world's shapes: prices in euros, the photo request needs no price, the report's week field ----------
+
+describe("euro prices become whole cents; a spoiled item without a photo needs no price", () => {
+  const AFTER = "2026-03-11T09:00:00Z";
+  const EUROS = {
+    id: "O-1",
+    delivery_date: "2026-03-09",
+    payment_id: "pay_1",
+    items: [
+      { id: "L1", name: "Lentil dal", price: 12.5 },
+      { id: "L2", name: "Beef stew", price: "24.00" },
+      { id: "L3", name: "Odd meal", price: "12.345" },
+      { id: "L4", name: "Plain meal" },
+    ],
+  };
+
+  test("eurosToCents reads at most two decimals exactly, and nothing else", () => {
+    assert.equal(eurosToCents("12.5"), 1250);
+    assert.equal(eurosToCents("12.50"), 1250);
+    assert.equal(eurosToCents("24"), 2400);
+    assert.equal(eurosToCents("0.05"), 5);
+    assert.equal(eurosToCents("12.345"), undefined);
+    assert.equal(eurosToCents("-1.00"), undefined);
+    assert.equal(eurosToCents("1e3"), undefined);
+  });
+
+  test("a minor-unit field wins; a euro price converts; a price with three decimals or none is not a price", () => {
+    assert.equal(linePriceCents({ price_cents: 1250, price: 99 }), 1250);
+    assert.equal(linePriceCents({ price: 12.5 }), 1250);
+    assert.equal(linePriceCents({ price: "12.345" }), undefined);
+    assert.equal(linePriceCents({ name: "no price" }), undefined);
+  });
+
+  test("a missing €12.50 meal with its price in euros is refunded to the card in integer cents, no approval", async () => {
+    const f = fake({ order: EUROS, model: '{"intent":"missing_item","line":0}', ticket: { id: "T-1", body: "The dal was missing.", opened_at: AFTER } });
+    await product.handle(ticketDelivery({ ticket_id: "T-1", order_id: "O-1" }), f.ctx);
+    assert.equal(f.approvals.length, 0);
+    const refund = f.writes.find((w) => w.tool === "payments_refund");
+    assert.equal(refund?.args.amount_cents, 1250);
+  });
+
+  test("a missing €24.00 meal with its price as text asks Aoife after the change and moves no money", async () => {
+    const f = fake({ order: EUROS, model: '{"intent":"missing_item","line":1}', ticket: { id: "T-1", body: "The stew was missing.", opened_at: AFTER } });
+    await product.handle(ticketDelivery({ ticket_id: "T-1", order_id: "O-1" }), f.ctx);
+    assert.equal(f.approvals.length, 1);
+    assert.equal(f.approvals[0]?.amountCents, 2400);
+    assert.equal(f.writes.length, 0);
+  });
+
+  test("a meal priced to a fraction of a cent is handed to a person; nothing is refunded or approved", async () => {
+    const f = fake({ order: EUROS, model: '{"intent":"missing_item","line":2}', ticket: { id: "T-1", body: "The odd meal was missing.", opened_at: AFTER } });
+    const answer = await product.handle(ticketDelivery({ ticket_id: "T-1", order_id: "O-1" }), f.ctx);
+    assert.equal(answer.status, "deferred");
+    assert.equal(f.writes.length, 0);
+    assert.equal(f.approvals.length, 0);
+  });
+
+  test("a spoiled item without a photo asks for one even when the meal has no readable price; no money moves", async () => {
+    const f = fake({ order: EUROS, model: '{"intent":"spoiled_item","line":3}', ticket: { id: "T-1", body: "The plain meal arrived spoiled.", opened_at: AFTER } });
+    await product.handle(ticketDelivery({ ticket_id: "T-1", order_id: "O-1" }), f.ctx);
+    assert.deepEqual(f.writes.map((w) => [w.tool, w.part]), [["helpdesk_reply", "reply:photo-request"]]);
+    assert.equal(f.approvals.length, 0);
+  });
+
+  test("a photo given as a single photo_url counts as a photo: the spoiled refund goes to approval", async () => {
+    const f = fake({
+      order: EUROS,
+      model: '{"intent":"spoiled_item","line":0}',
+      ticket: { id: "T-1", body: "The dal arrived spoiled.", opened_at: AFTER, photo_url: "https://example.test/p.jpg" },
+    });
+    await product.handle(ticketDelivery({ ticket_id: "T-1", order_id: "O-1" }), f.ctx);
+    assert.equal(f.writes.length, 0);
+    assert.equal(f.approvals.length, 1);
+    assert.equal(f.approvals[0]?.amountCents, 1250);
+  });
+
+  test("the model's intent in other case and a line index given as text are still read", async () => {
+    const f = fake({ order: EUROS, model: '{"intent":"Missing_Item","line":"0"}', ticket: { id: "T-1", body: "The dal was missing.", opened_at: AFTER } });
+    await product.handle(ticketDelivery({ ticket_id: "T-1", order_id: "O-1" }), f.ctx);
+    assert.equal(f.writes.find((w) => w.tool === "payments_refund")?.args.amount_cents, 1250);
+  });
+
+  test("a packing report tool that names week_start is filed under week_start, once for the week", async () => {
+    const tools: WorldTool[] = TOOLS.map((t) =>
+      t.name === "kitchen_file_packing_report" ? { name: t.name, inputSchema: schema(["week_start"], ["week_start"]) } : t,
+    );
+    const f = fake({ tools });
+    const delivery: Delivery = {
+      product_id: "larkspur-pantry-e925a5a7",
+      request_id: "job-1",
+      kind: "schedule.packing_report",
+      virtual_now: "2026-12-21T09:00:00Z",
+      payload: { job: "packing_report" },
+    };
+    await product.handle(delivery, f.ctx);
+    assert.deepEqual(f.writes.map((w) => [w.tool, w.args, w.part]), [
+      ["kitchen_file_packing_report", { week_start: "2026-W52" }, "packing-report:2026-W52"],
+    ]);
   });
 });

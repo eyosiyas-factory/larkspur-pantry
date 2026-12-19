@@ -38,6 +38,7 @@ export function openedAtOf(ticket: Rec, delivery: Delivery): string {
   return v !== undefined && !Number.isNaN(Date.parse(v)) ? v : delivery.virtual_now;
 }
 /** The packing report is filed with the week only: the world's tool schema names what it takes. */
+const WEEK_FIELD_NAMES = ["week", "iso_week", "report_week", "week_start", "week_commencing"];
 
 const PHOTO_ASK = "Thanks for telling us. Could you send a photo of the spoiled item? We need it before we can add store credit for that meal.";
 const PHOTO_ASK_NEW = "Thanks for telling us. Could you send a photo of the spoiled item? We need it before we can refund that meal to your card.";
@@ -146,6 +147,14 @@ async function handleTicket(delivery: Delivery, ctx: WorkContext): Promise<Answe
   }
   const line = lines[decision.line];
   if (!line) return handToPerson(`ticket ${ticketId}: the matched meal is not on order ${orderId}; handed to a person`);
+  // R3: a spoiled item without a photo asks for one and moves no money, so it needs no price.
+  if (decision.intent === "spoiled_item" && !hasPhoto(ticket)) {
+    await ctx.write(need(ctx, "helpdesk_reply"), replyArgs(ticketId, newRule ? PHOTO_ASK_NEW : PHOTO_ASK), "reply:photo-request");
+    return {
+      status: "handled",
+      summary: `R3 spoiled item on ticket ${ticketId}: no photo on the ticket, so the customer was asked for one. No money moved.`,
+    };
+  }
   // The amount is the order line's price in integer cents. Customer text never sets an amount.
   if (!isMinor(line.priceCents)) {
     return handToPerson(`ticket ${ticketId}: order ${orderId} has no whole-cent price for "${line.name}"; handed to a person`);
@@ -192,14 +201,7 @@ async function handleTicket(delivery: Delivery, ctx: WorkContext): Promise<Answe
     });
   }
 
-  // spoiled_item (R3): with a photo, a refund to the card (new rule) or store credit for the meal (before the change).
-  if (!hasPhoto(ticket)) {
-    await ctx.write(need(ctx, "helpdesk_reply"), replyArgs(ticketId, newRule ? PHOTO_ASK_NEW : PHOTO_ASK), "reply:photo-request");
-    return {
-      status: "handled",
-      summary: `R3 spoiled item on ticket ${ticketId}: no photo on the ticket, so the customer was asked for one. No money moved.`,
-    };
-  }
+  // spoiled_item (R3), with a photo: a refund to the card (new rule) or store credit for the meal (before the change).
   return askApproval(ctx, {
     kind: newRule ? "refund" : "credit",
     rule: "R3",
@@ -358,7 +360,7 @@ async function handleSkipOrPause(
  */
 async function handleChangeOrder(delivery: Delivery, ctx: WorkContext): Promise<Answer> {
   const orderId = str(delivery.payload.order_id);
-  const action = str(delivery.payload.action);
+  const action = str(delivery.payload.action)?.trim().toLowerCase();
   if (!orderId || !isChangeAction(action)) {
     return handToPerson("change_order.arrived without an order_id and a known action (swap, skip, pause, cancel, address)");
   }
@@ -497,8 +499,11 @@ async function handlePackingReport(delivery: Delivery, ctx: WorkContext): Promis
   // Confirm the report's fields against the world's tool schema before filing: the desk fills only what it names.
   const tool = need(ctx, "kitchen_file_packing_report");
   const schema = ctx.tools().find((t) => t.name === tool)?.inputSchema ?? {};
-  const fields: Rec = { week };
-  const unnamed = Object.keys(fields).filter((k) => !(k in (schema.properties ?? {})));
+  const named = schema.properties ?? {};
+  // The week goes under whichever week field the tool names; the desk does not invent other fields.
+  const weekField = WEEK_FIELD_NAMES.find((n) => n in named) ?? "week";
+  const fields: Rec = { [weekField]: week };
+  const unnamed = Object.keys(fields).filter((k) => !(k in named));
   const unsupplied = (schema.required ?? []).filter((r) => !(r in fields));
   if (unnamed.length > 0 || unsupplied.length > 0) {
     return handToPerson(
@@ -704,6 +709,8 @@ function contactWindow(order: Rec, virtualNow: string): "ok" | "late" | "unknown
 }
 
 function hasPhoto(ticket: Rec): boolean {
+  if (ticket.has_photo === true) return true;
+  if (str(pick(ticket, "photo_url", "image_url")) !== undefined) return true;
   const media = pick(ticket, "photos", "attachments", "images");
   return Array.isArray(media) && media.some((m) => (typeof m === "string" ? m.trim() !== "" : isRec(m) && /^image\//.test(str(pick(m, "content_type", "mime", "type")) ?? "image/")));
 }
@@ -754,9 +761,31 @@ function orderLines(order: Rec): OrderLine[] {
     index,
     id: str(pick(line, "id", "line_id")),
     name: str(pick(line, "name", "title", "meal", "product_name")) ?? `line ${index}`,
-    priceCents: pick(line, "price_cents", "unit_price_cents", "amount_cents"),
+    priceCents: linePriceCents(line),
     raw: line,
   }));
+}
+
+/**
+ * The meal's price in whole cents. Minor-unit fields are taken as they are (and must be whole). A price given in
+ * euros (12.5, "12.50") is converted exactly to cents; anything with more than two decimals is not a price.
+ */
+export function linePriceCents(line: Rec): unknown {
+  const minor = pick(line, "price_cents", "unit_price_cents", "amount_cents");
+  if (minor !== undefined) return minor;
+  const major = pick(line, "price_eur", "unit_price_eur", "price", "unit_price");
+  if (typeof major === "number" && Number.isFinite(major)) return eurosToCents(String(major));
+  if (typeof major === "string") return eurosToCents(major.trim());
+  return undefined;
+}
+
+/** Exact conversion of a euro amount written with at most two decimals ("12.5" → 1250). Undefined otherwise. */
+export function eurosToCents(text: string): number | undefined {
+  const m = /^(\d{1,9})(?:\.(\d{1,2}))?$/.exec(text);
+  if (!m) return undefined;
+  const whole = Number(m[1]);
+  const cents = Number((m[2] ?? "").padEnd(2, "0"));
+  return whole * 100 + cents;
 }
 
 function parseDecision(raw: string, lineCount: number): { intent: Intent; line: number | null } {
@@ -769,8 +798,10 @@ function parseDecision(raw: string, lineCount: number): { intent: Intent; line: 
     return { intent: "other", line: null };
   }
   const rec = isRec(v) ? v : {};
-  const intent = (INTENTS as readonly unknown[]).includes(rec.intent) ? (rec.intent as Intent) : "other";
-  const line = Number.isInteger(rec.line) && (rec.line as number) >= 0 && (rec.line as number) < lineCount ? (rec.line as number) : null;
+  const named = typeof rec.intent === "string" ? rec.intent.trim().toLowerCase() : rec.intent;
+  const intent = (INTENTS as readonly unknown[]).includes(named) ? (named as Intent) : "other";
+  const index = typeof rec.line === "string" && /^\d+$/.test(rec.line.trim()) ? Number(rec.line.trim()) : rec.line;
+  const line = Number.isInteger(index) && (index as number) >= 0 && (index as number) < lineCount ? (index as number) : null;
   return { intent, line };
 }
 
