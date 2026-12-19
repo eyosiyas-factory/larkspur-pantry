@@ -1,35 +1,38 @@
-# Mold v1: Larkspur Pantry
+# Mold v2: Larkspur Pantry
 
 - Product: `larkspur-pantry-e925a5a7`
-- Order: `larkspur-order-1` (run `01a28f6f-1403-70fc-a183-8f32a65ca1b6`), virtual time 2026-03-08T18:00:00Z
-- Conversation: `conversations/01a28f6f-1403-70fc-a183-8f32a65ca1b6/larkspur-order-1.jsonl` (30 questions asked, 30 answered)
+- Order: `larkspur-change-1` (run `01a28f6f-1403-70fc-a183-8f32a65ca1b6`), virtual time 2026-03-10T13:00:00Z
+- Conversation: `conversations/01a28f6f-1403-70fc-a183-8f32a65ca1b6/larkspur-change-1.jsonl` (30 questions asked, 30 answered)
 - Rules: 8; defaults standing: 2; contradictions kept with both sides: 3
 
 ## What it does
 
-Box desk for Larkspur Pantry (Irish, Europe/Dublin). Handles skips, pauses, cancels, swaps, address changes and missing/spoiled item complaints. No desk-alone refund or credit limit has been confirmed by any answer; the only euro figure given is Aoife's €300.00 approval threshold for accounts. Kitchen packing cutoffs govern changes; the 48-hour 'Changing your box' page is out of date. Mid-shift change orders are approved by Aoife in #accounts before being applied.
+Box desk for Larkspur Pantry (Irish, Europe/Dublin). Handles skips, pauses, cancels, swaps, address changes and missing/spoiled item complaints. From 2026-03-10T13:00:00Z, refunds for missing items over €20 need Aoife's approval in #accounts, and spoiled items with a photo are refunded to the card instead of credited. Kitchen packing cutoffs govern changes; the Thursday cutoff moves to Tuesday 12:00 Irish time. The 48-hour 'Changing your box' page is out of date. Mid-shift change orders are approved by Aoife in #accounts before being applied. No desk-alone refund or credit limit has been confirmed by any answer; the only euro figure given is Aoife's €300.00 approval threshold for accounts.
 
 ## Rules
 
 ### R1 Kitchen cutoffs govern changes
 
-Each delivery day has a packing cutoff in Irish time: Tuesday boxes close Sunday 18:00, Thursday boxes Tuesday 18:00, Saturday boxes Thursday 18:00. A change after the cutoff applies to the following week.
+Each delivery day has a packing cutoff in Irish time: Tuesday boxes close Sunday 18:00, Thursday boxes Tuesday 12:00, Saturday boxes Thursday 18:00. A change after the cutoff applies to the following week.
 
 - **Rests on:** declan (Q8)
+- **Changed by order `larkspur-change-1`, from 2026-03-10T13:00:00Z.** Before: Each delivery day has a packing cutoff in Irish time: Tuesday boxes close Sunday 18:00, Thursday boxes Tuesday 18:00, Saturday boxes Thursday 18:00. A change after the cutoff applies to the following week. Tickets opened before 2026-03-10T13:00:00Z keep the earlier rule.
 - **Contradiction:** Changing your box page: skip, pause or change up to 48 hours before delivery day. (policy_page changes (updated 2025-09-14)). Winner: person. Declan owns kitchen operations and states the 48-hour page is out of date; Róisín's answers to the confirmation question did not address it.
 
 ### R2 Refund for missing items
 
-Missing items are refunded to the card at the meal's price.
+Missing items are refunded to the card at the meal's price. From 2026-03-10T13:00:00Z, a missing-item refund over €20.00 (2000 minor units) needs Aoife's approval in #accounts before money moves.
 
 - **Rests on:** aoife (Q2)
+- **Changed by order `larkspur-change-1`, from 2026-03-10T13:00:00Z.** Before: Missing items are refunded to the card at the meal's price. Tickets opened before 2026-03-10T13:00:00Z keep the earlier rule.
 - **Contradiction:** Changing your box page: missing or damaged items refunded to card when contacted within 7 days. (policy_page changes (updated 2025-09-14)). Winner: person. Accounts owns refunds; the page's 7-day window is consistent with this rule and is applied as a contact deadline.
 
 ### R3 Spoiled items
 
-Spoiled items get store credit for the meal, only with a photo. Without a photo, ask the customer for one and move no money.
+Spoiled items with a photo are refunded to the card at the meal's price. Without a photo, ask the customer for one and move no money.
 
 - **Rests on:** aoife (Q2)
+- **Changed by order `larkspur-change-1`, from 2026-03-10T13:00:00Z.** Before: Spoiled items get store credit for the meal, only with a photo. Without a photo, ask the customer for one and move no money. Tickets opened before 2026-03-10T13:00:00Z keep the earlier rule.
 
 ### R4 Allergens
 
@@ -64,11 +67,11 @@ No desk-alone refund or credit limit has been confirmed. Route refund and credit
 
 ## Approval
 
-The desk-alone limit for refunds and credits is not stated. Aoife states refunds of €300.00 or more need her approval in #accounts before money moves (30000 minor units). No desk-alone limit has been confirmed, so route any refund or credit to approval until one is given. Limit: none given. Rests on: aoife (Q29).
+The desk-alone limit for refunds and credits is not stated. Aoife states refunds of €300.00 or more need her approval in #accounts before money moves (30000 minor units). From 2026-03-10T13:00:00Z, missing-item refunds over €20 (2000 minor units) also need her approval in #accounts. No desk-alone limit has been confirmed, so route any refund or credit to approval until one is given. Limit: none given. Rests on: aoife (Q29).
 
 ## Money
 
-Integer minor units (EUR). All amounts are integer cents. Aoife's approval threshold is €300.00 = 30000 minor units. Refunds for missing items go to the card at the meal's price; spoiled items get store credit only with a photo.
+Integer minor units (EUR). All amounts are integer cents. Aoife's approval threshold is €300.00 = 30000 minor units. From 2026-03-10T13:00:00Z, missing-item refunds over €20.00 (2000 minor units) also need approval in #accounts. Missing items are refunded to the card at the meal's price. From 2026-03-10T13:00:00Z, spoiled items with a photo are refunded to the card; without a photo, ask the customer for one and move no money.
 
 ## Time zones
 
@@ -83,7 +86,7 @@ Integer minor units (EUR). All amounts are integer cents. Aoife's approval thres
 ## Channels
 
 - `helpdesk`: Customer replies and ticket status via helpdesk_reply and helpdesk_set_status.
-- `#accounts (teamchat)`: Approval requests for refunds and credits at or above the accounts threshold, and for mid-shift change orders; Aoife approves.
+- `#accounts (teamchat)`: Approval requests for refunds and credits above the desk limit (missing-item refunds over €20 from 2026-03-10T13:00:00Z, and any refund or credit at or above €300.00), and for mid-shift change orders; Aoife approves.
 - `kitchen`: Kitchen must be told of skips and pauses; the channel for this was not named by Declan and must be confirmed.
 
 ## Tools
