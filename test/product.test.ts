@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { Desk } from "../runtime/desk.ts";
 import { Store } from "../runtime/store.ts";
 import type { Services, WorkContext, WorldTool, Delivery, DecidedApproval } from "../runtime/index.ts";
-import { checkMealAgainstDeclared, packingWeek, product } from "../src/product.ts";
+import { changeWindow, checkMealAgainstDeclared, packingWeek, parseCutoffs, product, weekdayIn, zonedInstant } from "../src/product.ts";
 
 const NAMES = [
   "helpdesk_get_ticket", "helpdesk_merge", "helpdesk_reply", "helpdesk_search", "helpdesk_set_status",
@@ -19,6 +19,7 @@ interface Fixture {
   ticket?: Record<string, unknown>;
   order?: Record<string, unknown>;
   subscription?: Record<string, unknown>;
+  cutoffs?: unknown;
   model?: string;
 }
 
@@ -27,11 +28,21 @@ const ORDER = {
   id: "O-1",
   subscription_id: "S-1",
   delivery_date: "2026-03-05",
+  delivery_day: "Thursday",
   items: [{ meal_id: "M-SALMON", price_cents: 1450 }, { meal_id: "M-PASTA", price_cents: 1100 }],
   available_swaps: [
     { meal_id: "M-SATAY", price_cents: 1300, allergens: ["peanut", "soy"] },
     { meal_id: "M-RICE", price_cents: 1200, allergens: ["gluten"] },
     { meal_id: "M-MYSTERY", price_cents: 1200 },
+  ],
+};
+/** The kitchen tool's cutoff sample (R7): Tuesday boxes close Sunday 18:00, Thursday Tuesday 18:00, Saturday Thursday 18:00. */
+const CUTOFFS = {
+  timezone: "Europe/Dublin",
+  cutoffs: [
+    { delivery_day: "Tuesday", cutoff: "Sunday 18:00" },
+    { delivery_day: "Thursday", cutoff: "Tuesday 18:00" },
+    { delivery_day: "Saturday", cutoff: "Thursday 18:00" },
   ],
 };
 /** The subscription declares a peanut allergy (R4). */
@@ -55,7 +66,7 @@ function fakeCtx(f: Fixture = {}, subject = "ticket:T-1", virtualNow = "2026-03-
       if (tool === "helpdesk_get_ticket") return f.ticket ?? TICKET;
       if (tool === "orders_get") return f.order ?? ORDER;
       if (tool === "orders_get_subscription") return f.subscription ?? SUB;
-      if (tool === "kitchen_get_cutoffs") return { timezone: "Europe/Dublin", cutoffs: [] };
+      if (tool === "kitchen_get_cutoffs") return f.cutoffs ?? CUTOFFS;
       throw new Error(`unexpected read ${tool}`);
     },
     write: async (tool, args, part) => {
@@ -182,7 +193,7 @@ test("refund.settled is recorded to accounts and the customer is told", async ()
   assert.ok(writes.some((w) => w.tool === "helpdesk_reply"));
 });
 
-test("packing week for Monday 09:00 Irish time covers the Tuesday to Sunday 18:00 cutoff before it", () => {
+test("R8: packing week for Monday 09:00 Irish time covers the Tuesday to Sunday 18:00 cutoff before it", () => {
   // Monday 21 Dec 2026, 09:00 GMT (Irish winter time)
   assert.deepEqual(
     (({ start, end }) => ({ start, end }))(packingWeek("2026-12-21T09:00:00Z")),
@@ -195,15 +206,15 @@ test("packing week for Monday 09:00 Irish time covers the Tuesday to Sunday 18:0
   );
 });
 
-test("the Sunday 18:00 Irish cutoff changes which week is current", () => {
+test("R8: the Sunday 18:00 Irish cutoff changes which week is current", () => {
   // Sunday 27 Dec 17:59 Irish time (17:59Z) is still before the cutoff
   assert.equal(packingWeek("2026-12-27T17:59:00Z").end, "2026-12-20");
   // Sunday 27 Dec 18:01 Irish time (18:01Z) is after the cutoff
   assert.equal(packingWeek("2026-12-27T18:01:00Z").end, "2026-12-27");
 });
 
-test("schedule.packing_report files the packing week with kitchen_file_packing_report once", async () => {
-  const { ctx, writes } = fakeCtx({}, "schedule.packing_report:2026-12-20");
+test("R8/R9: schedule.packing_report files the packing week with kitchen_file_packing_report once", async () => {
+  const { ctx, writes, reads } = fakeCtx({}, "schedule.packing_report:2026-12-20");
   const answer = await product.handle(
     { product_id: "p", request_id: "R-2", kind: "schedule.packing_report", virtual_now: "2026-12-21T09:00:00Z", payload: { job: "packing" } },
     ctx,
@@ -213,6 +224,7 @@ test("schedule.packing_report files the packing week with kitchen_file_packing_r
   assert.equal(filed?.args.week_start, "2026-12-15");
   assert.equal(filed?.args.week_end, "2026-12-20");
   assert.equal(filed?.part, "packing-report");
+  assert.ok(reads.some((r) => r.tool === "kitchen_get_cutoffs" && r.args.timezone === "Europe/Dublin"), "R7: cutoffs are read from the tool");
   assert.equal(product.subject!({ product_id: "p", request_id: "R-2", kind: "schedule.packing_report", virtual_now: "2026-12-21T09:00:00Z", payload: {} }), "schedule.packing_report:2026-12-20");
 });
 
@@ -369,4 +381,104 @@ test("R4: through the runtime, a refused swap writes no subscription_swap and pa
   assert.ok(!calls.some((c) => c.tool === "payments_refund" || c.tool === "payments_issue_credit"));
   assert.ok(calls.some((c) => c.tool === "helpdesk_reply"));
   store.close();
+});
+
+const SWAP_TICKET = { ...TICKET, swap_to_meal_id: "M-RICE" };
+
+test("R5: an allergen refusal is sent to Declan for review, with no approval or sign-off requested", async () => {
+  const { ctx, writes, approvals } = fakeCtx({ model: "swap_request", ticket: { ...TICKET, swap_to_meal_id: "M-SATAY" } });
+  const answer = await product.handle(ticketDelivery(), ctx);
+  assert.equal(answer.status, "handled");
+  assert.equal(approvals.length, 0, "a refusal asks for no approval");
+  const note = writes.find((w) => w.tool === "teamchat_post");
+  assert.match(String(note?.args.text), /Declan/);
+  assert.match(String(note?.args.text), /R5/);
+  assert.ok(!String(note?.args.text).includes("Peanut"), "the note does not repeat customer text");
+  assert.ok(!writes.some((w) => w.tool === "subscription_swap" || w.tool === "payments_refund" || w.tool === "payments_issue_credit"));
+  assert.match(answer.summary, /R5/);
+});
+
+test("R6: a change made before the Sunday 18:00 cutoff lands on the Tuesday delivery", () => {
+  const rules = parseCutoffs(CUTOFFS)!;
+  // Sunday 20 Dec 2026, 17:59 Irish time (winter time = UTC)
+  assert.deepEqual(changeWindow("2026-12-20T17:59:00Z", 2, rules), { deliveryDate: "2026-12-22", cutoffDate: "2026-12-20", cutoffTime: "18:00", followingWeek: false });
+  // Exactly at the cutoff is still accepted
+  assert.equal(changeWindow("2026-12-20T18:00:00Z", 2, rules)?.deliveryDate, "2026-12-22");
+});
+
+test("R6: a change after the Sunday 18:00 cutoff applies to the following week's Tuesday box", () => {
+  const rules = parseCutoffs(CUTOFFS)!;
+  const after = changeWindow("2026-12-20T18:01:00Z", 2, rules);
+  assert.equal(after?.deliveryDate, "2026-12-29");
+  assert.equal(after?.followingWeek, true);
+});
+
+test("R6: changes are accepted up to the cutoff, not 48 hours before delivery", () => {
+  const rules = parseCutoffs(CUTOFFS)!;
+  // Sunday 20 Dec 17:00 is 55 hours before the Tuesday delivery, so a 48-hour rule would already refuse it.
+  assert.equal(changeWindow("2026-12-20T17:00:00Z", 2, rules)?.deliveryDate, "2026-12-22");
+});
+
+test("R6: Thursday boxes close Tuesday 18:00 and Saturday boxes close Thursday 18:00", () => {
+  const rules = parseCutoffs(CUTOFFS)!;
+  // Tuesday 22 Dec 2026
+  assert.equal(changeWindow("2026-12-22T17:59:00Z", 4, rules)?.deliveryDate, "2026-12-24");
+  assert.equal(changeWindow("2026-12-22T18:01:00Z", 4, rules)?.deliveryDate, "2026-12-31");
+  // Thursday 24 Dec 2026
+  assert.equal(changeWindow("2026-12-24T17:59:00Z", 6, rules)?.deliveryDate, "2026-12-26");
+  assert.equal(changeWindow("2026-12-24T18:01:00Z", 6, rules)?.deliveryDate, "2027-01-02");
+});
+
+test("R6: the cutoff is in Irish summer time, so 18:00 Dublin is 17:00 UTC in July", () => {
+  assert.equal(zonedInstant("2026-07-05", "18:00"), Date.parse("2026-07-05T17:00:00Z"));
+  assert.equal(zonedInstant("2026-12-20", "18:00"), Date.parse("2026-12-20T18:00:00Z"));
+  const rules = parseCutoffs(CUTOFFS)!;
+  // Sunday 5 July 2026, 17:59 IST (16:59Z) is before the cutoff; 18:01 IST (17:01Z) is after it.
+  assert.equal(changeWindow("2026-07-05T16:59:00Z", 2, rules)?.deliveryDate, "2026-07-07");
+  assert.equal(changeWindow("2026-07-05T17:01:00Z", 2, rules)?.deliveryDate, "2026-07-14");
+});
+
+test("R6: a swap after the cutoff is written for the following week and the customer is told", async () => {
+  // Tuesday 10 Mar 2026, 10:00 Irish time: the Thursday 12 Mar box's cutoff (Tue 18:00) has not passed yet.
+  const early = fakeCtx({ model: "swap_request", ticket: SWAP_TICKET });
+  await product.handle(ticketDelivery("2026-03-10T10:00:00Z"), early.ctx);
+  assert.equal(early.writes.find((w) => w.tool === "subscription_swap")?.args.effective_delivery_date, "2026-03-12");
+  // Tuesday 10 Mar 2026, 18:30 Irish time: the cutoff has passed, so the swap is for Thursday 19 Mar.
+  const late = fakeCtx({ model: "swap_request", ticket: SWAP_TICKET });
+  const answer = await product.handle(ticketDelivery("2026-03-10T18:30:00Z"), late.ctx);
+  assert.equal(late.writes.find((w) => w.tool === "subscription_swap")?.args.effective_delivery_date, "2026-03-19");
+  assert.match(String(late.writes.find((w) => w.tool === "helpdesk_reply")?.args.body), /after the cutoff, so it applies to your box on 2026-03-19/);
+  assert.match(answer.summary, /R6/);
+});
+
+test("R6: a swap with no delivery day on the ticket or order is held for a person, not guessed", async () => {
+  const { ctx, writes } = fakeCtx({ model: "swap_request", ticket: SWAP_TICKET, order: { ...ORDER, delivery_day: undefined } });
+  const answer = await product.handle(ticketDelivery(), ctx);
+  assert.ok(!writes.some((w) => w.tool === "subscription_swap"));
+  assert.match(answer.summary, /R6/);
+});
+
+test("R7: cutoffs come from kitchen_get_cutoffs in Europe/Dublin, so the tool's answer decides the week", async () => {
+  // The tool says Thursday boxes close Wednesday 18:00. On Wednesday 11 Mar 10:00 that is still open, so the box is Thursday 12 Mar.
+  const tool = { timezone: "Europe/Dublin", cutoffs: [{ delivery_day: "Thursday", cutoff: "Wednesday 18:00" }] };
+  const { ctx, writes, reads } = fakeCtx({ model: "swap_request", ticket: SWAP_TICKET, cutoffs: tool });
+  await product.handle(ticketDelivery("2026-03-11T10:00:00Z"), ctx);
+  assert.ok(reads.some((r) => r.tool === "kitchen_get_cutoffs" && r.args.timezone === "Europe/Dublin"));
+  assert.equal(writes.find((w) => w.tool === "subscription_swap")?.args.effective_delivery_date, "2026-03-12");
+});
+
+test("R7: when kitchen_get_cutoffs gives no usable cutoffs, a change is held rather than guessed", async () => {
+  const { ctx, writes } = fakeCtx({ model: "swap_request", ticket: SWAP_TICKET, cutoffs: { timezone: "Europe/Dublin", cutoffs: [] } });
+  const answer = await product.handle(ticketDelivery(), ctx);
+  assert.ok(!writes.some((w) => w.tool === "subscription_swap"));
+  assert.match(answer.summary, /R6/);
+});
+
+test("R6/R7: weekday and cutoff parsing read the tool's text forms", () => {
+  assert.equal(weekdayIn("Tue"), 2);
+  assert.equal(weekdayIn("Thursday"), 4);
+  assert.equal(weekdayIn(undefined), undefined);
+  assert.equal(parseCutoffs({ cutoffs: [{ delivery_day: "Tuesday", cutoff_day: "Sunday", cutoff_time: "18:00" }] })?.[0]?.cutoffDay, 0);
+  assert.equal(parseCutoffs({ cutoffs: [{ delivery_day: "Tuesday" }] }), undefined);
+  assert.equal(parseCutoffs({ cutoffs: [{ delivery_day: "Tuesday", cutoff: "Sunday 18:00", timezone: "UTC" }] }), undefined);
 });
