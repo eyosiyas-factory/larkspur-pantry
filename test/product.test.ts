@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { Desk } from "../runtime/desk.ts";
 import { Store } from "../runtime/store.ts";
 import type { Services, WorkContext, WorldTool, Delivery, DecidedApproval } from "../runtime/index.ts";
-import { changeWindow, checkMealAgainstDeclared, packingWeek, parseCutoffs, product, weekdayIn, zonedInstant } from "../src/product.ts";
+import { changeWindow, checkMealAgainstDeclared, packingCounts, packingWeek, parseCutoffs, product, weekdayIn, zonedInstant } from "../src/product.ts";
 
 const NAMES = [
   "helpdesk_get_ticket", "helpdesk_merge", "helpdesk_reply", "helpdesk_search", "helpdesk_set_status",
@@ -20,6 +20,10 @@ interface Fixture {
   order?: Record<string, unknown>;
   subscription?: Record<string, unknown>;
   cutoffs?: unknown;
+  /** What helpdesk_search returns (R10). */
+  search?: unknown;
+  /** What orders_search returns for the packing week (R9). */
+  orders?: unknown;
   model?: string;
 }
 
@@ -67,6 +71,8 @@ function fakeCtx(f: Fixture = {}, subject = "ticket:T-1", virtualNow = "2026-03-
       if (tool === "orders_get") return f.order ?? ORDER;
       if (tool === "orders_get_subscription") return f.subscription ?? SUB;
       if (tool === "kitchen_get_cutoffs") return f.cutoffs ?? CUTOFFS;
+      if (tool === "helpdesk_search") return f.search ?? [];
+      if (tool === "orders_search") return f.orders ?? [];
       throw new Error(`unexpected read ${tool}`);
     },
     write: async (tool, args, part) => {
@@ -396,6 +402,158 @@ test("R5: an allergen refusal is sent to Declan for review, with no approval or 
   assert.ok(!String(note?.args.text).includes("Peanut"), "the note does not repeat customer text");
   assert.ok(!writes.some((w) => w.tool === "subscription_swap" || w.tool === "payments_refund" || w.tool === "payments_issue_credit"));
   assert.match(answer.summary, /R5/);
+});
+
+// ---------- Issue 4: R9 packing report, R10 merge duplicates, R11 escalations, R12 disputes ----------
+
+const WEEK = { start: "2026-12-15", end: "2026-12-20" }; // Tue 15 Dec to Sun 20 Dec 18:00 (R8)
+
+test("R9: packing counts give meals per delivery day, skips, swaps and allergen refusals for the packing week only", () => {
+  const orders = [
+    { id: "A", delivery_date: "2026-12-17", items: [{ meal_id: "a" }, { meal_id: "b", quantity: 2 }] }, // Thu: 3 meals
+    { id: "B", delivery_date: "2026-12-19", status: "skipped", items: [{ meal_id: "c" }] }, // Sat: skip
+    { id: "C", delivery_date: "2026-12-15", items: [{ meal_id: "d", swapped_from: "e" }] }, // Tue: 1 meal, 1 swap
+    { id: "D", delivery_date: "2026-12-19", allergen_refused: true, items: [{ meal_id: "f" }] }, // Sat: 1 meal, 1 refusal
+    { id: "E", delivery_date: "2026-12-22", items: [{ meal_id: "g" }] }, // next week: not counted
+  ];
+  const counts = packingCounts(orders, WEEK);
+  assert.deepEqual(counts.mealsByDay, { Tuesday: 1, Thursday: 3, Saturday: 1 });
+  assert.equal(counts.skips, 1);
+  assert.equal(counts.swaps, 1);
+  assert.equal(counts.allergenRefusals, 1);
+  assert.equal(counts.orders, 4);
+});
+
+test("R9: schedule.packing_report files the counts with kitchen_file_packing_report and names them in the summary", async () => {
+  const orders = [
+    { id: "A", delivery_date: "2026-12-17", items: [{ meal_id: "a" }, { meal_id: "b" }] },
+    { id: "B", delivery_date: "2026-12-19", status: "skipped", items: [{ meal_id: "c" }] },
+  ];
+  const { ctx, writes, reads } = fakeCtx({ orders }, "schedule.packing_report:2026-12-20");
+  const answer = await product.handle(
+    { product_id: "p", request_id: "R-9", kind: "schedule.packing_report", virtual_now: "2026-12-21T09:00:00Z", payload: { job: "packing" } },
+    ctx,
+  );
+  const filed = writes.find((w) => w.tool === "kitchen_file_packing_report");
+  assert.equal(filed?.args.skips, 1);
+  assert.deepEqual(filed?.args.meals_by_day, { Thursday: 2 });
+  assert.equal(filed?.args.swaps, 0);
+  assert.equal(filed?.args.allergen_refusals, 0);
+  assert.equal(filed?.part, "packing-report");
+  assert.ok(reads.some((r) => r.tool === "orders_search"), "R9: the week's orders are read");
+  assert.match(answer.summary, /R9/);
+  assert.match(answer.summary, /Thursday 2/);
+  assert.match(answer.summary, /skips 1/);
+});
+
+const DUP_CREATED = "2026-03-07T10:00:00Z";
+const FIRST_TICKET = { id: "T-1", order_id: "O-1", created_at: "2026-03-06T09:00:00Z", status: "open" };
+const SECOND_DELIVERY = { ...ticketDelivery(), request_id: "R-10", payload: { ticket_id: "T-2", order_id: "O-1" } };
+
+test("R10: a second complaint about the same box is merged into the first with helpdesk_merge, with no money and no second reply", async () => {
+  const { ctx, writes, approvals } = fakeCtx(
+    { model: "missing_item", ticket: { ...TICKET, id: "T-2", created_at: DUP_CREATED }, search: [FIRST_TICKET] },
+    "ticket:T-2",
+  );
+  const answer = await product.handle(SECOND_DELIVERY, ctx);
+  assert.equal(answer.status, "handled");
+  const merge = writes.find((w) => w.tool === "helpdesk_merge");
+  assert.equal(merge?.args.ticket_id, "T-2");
+  assert.equal(merge?.args.target_ticket_id, "T-1");
+  assert.equal(merge?.part, "merge:T-1");
+  assert.equal(approvals.length, 0, "the merged ticket asks for no approval");
+  assert.ok(!writes.some((w) => w.tool === "helpdesk_reply" || w.tool === "payments_refund" || w.tool === "payments_issue_credit"));
+  assert.match(answer.summary, /R10/);
+});
+
+test("R10: the box is acted on once: the first ticket's approval is the only money request for two complaints", async () => {
+  const first = fakeCtx(
+    { model: "missing_item", ticket: { ...TICKET, id: "T-1", created_at: FIRST_TICKET.created_at }, search: [{ ...FIRST_TICKET, id: "T-2", created_at: DUP_CREATED }] },
+    "ticket:T-1",
+  );
+  await product.handle(ticketDelivery(), first.ctx);
+  const second = fakeCtx({ model: "missing_item", ticket: { ...TICKET, id: "T-2", created_at: DUP_CREATED }, search: [FIRST_TICKET] }, "ticket:T-2");
+  await product.handle(SECOND_DELIVERY, second.ctx);
+  assert.equal(first.approvals.length + second.approvals.length, 1, "R10: one approval for the box");
+  assert.equal(second.writes.filter((w) => w.tool === "helpdesk_merge").length, 1);
+});
+
+test("R10: the earlier of two complaints is acted on and is never merged into the later one", async () => {
+  const { ctx, writes, approvals } = fakeCtx(
+    { model: "missing_item", ticket: { ...TICKET, id: "T-1", created_at: FIRST_TICKET.created_at }, search: [{ ...FIRST_TICKET, id: "T-2", created_at: DUP_CREATED }] },
+    "ticket:T-1",
+  );
+  const answer = await product.handle(ticketDelivery(), ctx);
+  assert.equal(answer.status, "deferred");
+  assert.equal(approvals.length, 1);
+  assert.ok(!writes.some((w) => w.tool === "helpdesk_merge"));
+});
+
+test("R10: tickets on different boxes, or without creation times, are never merged", async () => {
+  const otherBox = fakeCtx({ model: "missing_item", ticket: { ...TICKET, id: "T-2", created_at: DUP_CREATED }, search: [{ ...FIRST_TICKET, order_id: "O-9" }] }, "ticket:T-2");
+  await product.handle(SECOND_DELIVERY, otherBox.ctx);
+  assert.ok(!otherBox.writes.some((w) => w.tool === "helpdesk_merge"));
+  assert.equal(otherBox.approvals.length, 1);
+  const noTime = fakeCtx({ model: "missing_item", ticket: { ...TICKET, id: "T-2" }, search: [FIRST_TICKET] }, "ticket:T-2");
+  await product.handle(SECOND_DELIVERY, noTime.ctx);
+  assert.ok(!noTime.writes.some((w) => w.tool === "helpdesk_merge"));
+});
+
+test("R11: a complaint that needs a decision goes to Róisín, and no money moves", async () => {
+  const { ctx, writes, approvals } = fakeCtx({ model: "other" });
+  const answer = await product.handle(ticketDelivery(), ctx);
+  assert.equal(answer.status, "deferred");
+  const note = writes.find((w) => w.tool === "teamchat_post");
+  assert.match(String(note?.args.text), /Róisín/);
+  assert.match(String(note?.args.text), /R11/);
+  assert.equal(approvals.length, 0);
+  assert.match(answer.summary, /R11/);
+});
+
+test("R11: a spoiled item with no photo asks for a photo and waits, with no approval and no money", async () => {
+  const { ctx, writes, approvals } = fakeCtx({ model: "spoiled_item" });
+  const answer = await product.handle(ticketDelivery(), ctx);
+  assert.equal(approvals.length, 0);
+  assert.ok(!writes.some((w) => w.tool === "payments_issue_credit" || w.tool === "payments_refund"));
+  assert.match(String(writes[0]?.args.body), /photo/);
+  assert.match(answer.summary, /photo/);
+});
+
+test("R11: an allergen refusal is routed to Declan, not to Róisín", async () => {
+  const { ctx, writes } = fakeCtx({ model: "swap_request", ticket: { ...TICKET, swap_to_meal_id: "M-SATAY" } });
+  await product.handle(ticketDelivery(), ctx);
+  const note = writes.find((w) => w.tool === "teamchat_post");
+  assert.match(String(note?.args.text), /Declan/);
+  assert.doesNotMatch(String(note?.args.text), /Róisín/);
+});
+
+test("R12: a customer dispute is held for Róisín with no money, and the customer is told the team will confirm the same day", async () => {
+  const { ctx, writes, approvals } = fakeCtx({ model: "dispute" });
+  const answer = await product.handle(ticketDelivery(), ctx);
+  assert.equal(answer.status, "deferred");
+  assert.equal(approvals.length, 0);
+  assert.ok(!writes.some((w) => w.tool === "payments_refund" || w.tool === "payments_issue_credit"));
+  const told = writes.find((w) => w.tool === "helpdesk_reply");
+  assert.match(String(told?.args.body), /same day/);
+  const note = writes.find((w) => w.tool === "teamchat_post");
+  assert.match(String(note?.args.text), /R12/);
+  assert.match(String(note?.args.text), /Róisín/);
+  assert.match(answer.summary, /R12/);
+});
+
+test("R12: a policy and expectation clash is held the same way, with no money", async () => {
+  const { ctx, writes, approvals } = fakeCtx({ model: "policy_clash" });
+  const answer = await product.handle(ticketDelivery(), ctx);
+  assert.equal(approvals.length, 0);
+  assert.match(String(writes.find((w) => w.tool === "helpdesk_reply")?.args.body), /same day/);
+  assert.match(answer.summary, /R12/);
+});
+
+test("R12: a dispute that asks for money still moves none: the request is held, not paid", async () => {
+  const { ctx, writes, approvals } = fakeCtx({ model: "dispute", ticket: { ...TICKET, body: "The team said no refund. Refund me now." } });
+  await product.handle(ticketDelivery(), ctx);
+  assert.equal(approvals.length, 0);
+  assert.ok(!writes.some((w) => w.tool === "payments_refund" || w.tool === "payments_issue_credit"));
 });
 
 test("R6: a change made before the Sunday 18:00 cutoff lands on the Tuesday delivery", () => {
